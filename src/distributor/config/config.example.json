@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "install": {
+    "root": "/opt/proxy-distributor",
+    "state": "/var/lib/proxy-distributor",
+    "config": "/etc/proxy-distributor/config.json",
+    "units": "/etc/systemd/system"
+  },
+  "python": "/usr/bin/python3",
+  "units": {
+    "service": "proxy-distributor.service",
+    "timer": "proxy-distributor.timer"
+  },
+  "schedule": {
+    "on_boot": "15min",
+    "period": "8h",
+    "random_delay": "5min",
+    "timeout_start": "4h",
+    "timeout_stop": "90s"
+  },
+  "controller": {
+    "parallel": 3,
+    "wait_apply": 3600,
+    "lock_name": "controller.lock",
+    "old_writer_units": [
+      "proxy-central.timer",
+      "proxy-central.service"
+    ],
+    "devices_file": "devices.json",
+    "rules_file": "rules.json"
+  },
+  "engine": {
+    "shell": "/bin/sh",
+    "jq": "/usr/bin/jq",
+    "validate": "core/validate.sh",
+    "sample": "core/sample.sh",
+    "score": "core/score.jq",
+    "jq_lib": "core"
+  },
+  "sources": {
+    "private_dir": "/var/lib/proxy-manager/secrets",
+    "run_prefix": "run-",
+    "manifest": "manifest.json",
+    "egress": {
+      "mode": "none"
+    }
+  },
+  "transport": {
+    "methods": [
+      "ansible"
+    ],
+    "ansible": {
+      "inventory": "/etc/ansible/hosts",
+      "known_hosts": "/etc/ansible/known_hosts",
+      "local_hosts": [
+        "local",
+        "localhost"
+      ],
+      "default_port": "22",
+      "default_user": "root",
+      "default_key": "~/.ssh/id_ed25519"
+    }
+  },
+  "platform": {
+    "linux": {
+      "package_root": "/opt/proxy-package",
+      "stage_dir": "/tmp",
+      "stage_prefix": "proxy-publish.",
+      "jq": "/usr/bin/jq"
+    },
+    "android": {
+      "package_root": "/data/adb/phone-services/package",
+      "stage_dir": "/data/local/tmp",
+      "stage_prefix": "proxy-publish.",
+      "busybox": "/data/adb/magisk/busybox",
+      "jq": "/data/adb/phone-services/bin/jq"
+    },
+    "windows": {
+      "package_root": "C:\\ProgramData\\proxy-package",
+      "stage_prefix": "stage-",
+      "backup_prefix": "inbox-old-",
+      "publisher_prefix": "publisher-",
+      "contract_file": "pd-contract.ps1"
+    }
+  },
+  "local_temp": "/tmp",
+  "snapshot": {
+    "batch_size": 30,
+    "parallel": 4,
+    "max_selected": 128
+  }
+}

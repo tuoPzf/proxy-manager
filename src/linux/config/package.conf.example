@@ -1,0 +1,73 @@
+# proxy-package Linux configuration.
+#
+# Install this file at PREFIX/config/package.conf, owned by root, mode 0600 (or
+# 0400). bin/install.sh refuses any other owner or mode. Values are read by
+# lib/paths.sh: only the keys listed below exist, each value is checked against
+# its kind, and the file is never sourced as shell.
+#
+# Every value shown here is the default used by the shipped documentation. If
+# this machine has no Xray unit yet, see docs/INSTALL.md for the expected unit
+# and binary layout before changing XRAY_UNIT or XRAY_CONFIG.
+
+# Absolute root of the installed package. All package code lives below it.
+PREFIX=/opt/proxy-package
+
+# Package state: applied.json, last-good.json, pending.json, device-id, locks.
+# Must live below PREFIX; the directory is created 0700 root and is the only
+# writable location for the runtime.
+STATE_DIR=/opt/proxy-package/state
+
+# Where a controller publishes snapshot.json, rules.json, devices.json and the
+# .ready marker. Written only by the controller; the package reads it.
+INBOX_DIR=/opt/proxy-package/inbox
+
+# Guard log directory (the guard unit appends guard.log here; logrotate is
+# rendered into LOGROTATE_DIR).
+LOG_DIR=/var/log/proxy-package
+
+# The live Xray configuration this package owns and replaces transactionally.
+XRAY_CONFIG=/usr/local/etc/xray/config.json
+
+# Executables. Absolute paths only; nothing is resolved through PATH.
+XRAY_BIN=/usr/local/bin/xray
+JQ_BIN=/usr/bin/jq
+CURL_BIN=/usr/bin/curl
+SS_BIN=/usr/bin/ss
+TIMEOUT_BIN=/usr/bin/timeout
+FLOCK_BIN=/usr/bin/flock
+SYSTEMCTL_BIN=/usr/bin/systemctl
+
+# Unit and logrotate targets. systemd unit files are rendered into
+# SYSTEMD_UNIT_DIR from platform/linux/units/*.in; the logrotate fragment is
+# rendered into LOGROTATE_DIR.
+SYSTEMD_UNIT_DIR=/etc/systemd/system
+LOGROTATE_DIR=/etc/logrotate.d
+
+# Xray must already be a unit named here; this package never creates it.
+XRAY_UNIT=xray.service
+
+# Prefix of the units this package owns: UNIT_PREFIX.service (guard),
+# UNIT_PREFIX-apply.service (oneshot apply), UNIT_PREFIX.timer (inbox poller).
+UNIT_PREFIX=proxy-package
+
+# Platform adapter below PREFIX/platform/ that supplies health and reload.
+PLATFORM=linux
+
+# Guard cadence in seconds (also rendered into the guard unit as --tick).
+GUARD_TICK=300
+
+# Per-probe timeout in seconds handed to core/check-pools.sh.
+HEALTH_TIMEOUT=60
+
+# Seconds between installing a candidate config and the health probe.
+APPLY_SETTLE_SECONDS=10
+
+# Probe ports are taken from this contiguous high-port window
+# [START, END). The sampler skips live listeners and OS-reserved ports.
+SAMPLE_PORT_WINDOW_START=18000
+SAMPLE_PORT_WINDOW_END=30000
+
+# HEALTH_PORT is deliberately not a key: the health port is a device property
+# (health_port in devices.json) and the built-in inbound in the Xray config.
+# core/apply.sh reads it from the device entry; check-pools.sh reads it from the
+# pm-health-socks inbound. There is nothing to configure here.

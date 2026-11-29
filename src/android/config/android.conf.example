@@ -1,0 +1,79 @@
+# proxy-package Android configuration.
+#
+# Install this file at PREFIX/config/android.conf, owned by root, mode 0600 (or
+# 0400). bin/install.sh refuses any other owner or mode. Values are read by
+# lib/paths.sh: only the keys listed below exist, each value is checked against
+# its kind, and the file is never sourced as shell.
+#
+# Every value shown here is a default for the reference device. Change a value
+# only after reading docs/README.md; the code carries no fallback of its own.
+
+# Root of the phone service tree and of the installed package. PREFIX, STATE_DIR,
+# INBOX_DIR and LOG_DIR must live below PHONE_ROOT.
+PHONE_ROOT=/data/adb/phone-services
+PREFIX=/data/adb/phone-services/package
+STATE_DIR=/data/adb/phone-services/package/state
+INBOX_DIR=/data/adb/phone-services/package/inbox
+LOG_DIR=/data/adb/phone-services/package/logs
+
+# Executables. Absolute paths only; nothing is resolved through PATH.
+XRAY_BIN=/data/adb/phone-services/proxy/xray
+JQ_BIN=/data/adb/phone-services/bin/jq
+BUSYBOX_BIN=/data/adb/magisk/busybox
+SYSTEM_BIN=/system/bin
+
+# Where the boot hook is rendered. SERVICE_D_DIR is the Magisk late_start hook
+# directory; the rendered file is SERVICE_D_DIR/HOOK_NAME.sh, 0755 root:root.
+SERVICE_D_DIR=/data/adb/service.d
+HOOK_NAME=proxy-package
+
+# Phone sshd. The tree is owned by the phone's own install; this package only
+# starts the configured binary and never rewrites its configuration.
+# SSHD_PORT is optional and is the only key that may be left empty. A declared
+# port wins over the Port line of SSHD_CONFIG; an empty value (or an absent key)
+# means "read that file". When neither yields a port the guard reports
+# sshd=port-unknown and starts nothing -- the port is never guessed.
+SSHD_BIN=/data/adb/phone-services/ssh/bin/sshd
+SSHD_CONFIG=/data/adb/phone-services/ssh/sshd_config
+SSHD_LIB=/data/adb/phone-services/ssh/lib
+SSHD_PORT=
+
+# Loopback listeners of the package Xray instance. They must be distinct.
+SOCKS_PORT=49080
+HTTP_PORT=49081
+HEALTH_PORT=49082
+TPROXY_PORT=49083
+
+# Transparent capture plane (iptables/ip rule/table) and the loopback alias
+# redirects the phone's apps already use.
+FW_MARK=0x40000000/0x40000000
+FW_TABLE=2022
+FW_PRIORITY=9000
+FW_CLEAR_MARK=0x0/0x60000000
+FW_SET_MARK=0x60000000/0x60000000
+FW_CONNMASK=0x60000000
+FW_ALIAS_SOCKS_PORT=10808
+FW_ALIAS_HTTP_PORT=10809
+FW_ALIAS_HEALTH_PORT=10810
+
+# Owner uids and destination prefixes that always bypass capture. Space
+# separated. Uids may be a single id or a lo-hi range; destinations are IPv4 or
+# IPv6 addresses with an optional prefix length.
+EXEMPT_UIDS=0-9999 10335 10109
+EXEMPT_DESTS=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8 203.0.113.10/32
+
+# Guard cadence and probe limits, in seconds.
+GUARD_TICK=30
+HEALTH_TIMEOUT=60
+APPLY_SETTLE_SECONDS=10
+
+# Minimum interval between two sshd spawn attempts.
+SSHD_RETRY_SECONDS=60
+
+# Quiet window after which a claimed inbox attempt without a receipt is retired
+# as an orphan.
+ATTEMPTED_ORPHAN_SECONDS=900
+
+# Contiguous high-port window [START, END) used for probe listeners.
+SAMPLE_PORT_WINDOW_START=18000
+SAMPLE_PORT_WINDOW_END=30000

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for locally published proxy package inbox bundles
+
+[Timer]
+OnBootSec=1min
+OnCalendar=minutely
+AccuracySec=10s
+Unit=@UNIT_PREFIX@-apply.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Proxy snapshot distributor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PD_ROOT=@INSTALL_ROOT@
+Environment=PD_CONFIG=@CONFIG@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@PYTHON@ @INSTALL_ROOT@/bin/proxy-distributor --apply --config @CONFIG@ --state @STATE@
+# A stop request needs time to reach the journal; the controller records the
+# termination and exits 143 instead of being killed mid-write.
+TimeoutStartSec=@TIMEOUT_START@
+TimeoutStopSec=@TIMEOUT_STOP@
+UMask=0077
+StandardOutput=journal
+StandardError=journal

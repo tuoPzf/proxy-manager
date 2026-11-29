@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "device": {
+    "id": ""
+  },
+  "paths": {
+    "state": "{install_root}\\state",
+    "inbox": "{install_root}\\inbox",
+    "config": "{install_root}\\config\\config.json",
+    "package_config": "{install_root}\\config\\package.config.json",
+    "logs": "{install_root}\\logs",
+    "bin": "{install_root}\\bin",
+    "lib": "{install_root}\\lib",
+    "platform": "{install_root}\\platform\\windows"
+  },
+  "binaries": {
+    "xray": "{paths.bin}\\xray.exe",
+    "jq": "{paths.bin}\\jq.exe",
+    "curl": "{paths.bin}\\curl.exe",
+    "winsw": "{paths.bin}\\winsw.exe",
+    "powershell": "{system_root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    "sc": "{system_root}\\System32\\sc.exe"
+  },
+  "services": {
+    "supervisor": {
+      "name": "proxy-package",
+      "description": "Proxy package inbox supervisor"
+    },
+    "xray": {
+      "name": "proxy-package-xray",
+      "description": "Proxy package Xray runtime"
+    },
+    "start_type": "Automatic",
+    "xray_start_type": "Manual",
+    "log_mode": "roll-by-size",
+    "log_size_kb": 1024,
+    "log_keep": 4,
+    "stop_timeout": "15 sec",
+    "recovery_actions": "restart/30000/restart/120000",
+    "recovery_reset_seconds": 86400
+  },
+  "supervisor": {
+    "poll_seconds": 10,
+    "health_interval_seconds": 300,
+    "health_timeout_seconds": 65,
+    "reload_timeout_seconds": 70
+  },
+  "apply": {
+    "jq_timeout_ms": 120000,
+    "settle_seconds": 65,
+    "health_timeout_seconds": 60,
+    "health_timeout_ms": 70000,
+    "reload_timeout_ms": 40000,
+    "xray_test_timeout_ms": 120000,
+    "sample_timeout_base_ms": 2100000,
+    "sample_timeout_per_node_ms": 90000,
+    "sample_timeout_max_ms": 7200000
+  },
+  "health": {
+    "probe_timeout_seconds": 60,
+    "probe_max_seconds": 8,
+    "retry_delay_seconds": 3,
+    "latency_codes": [
+      200,
+      204
+    ]
+  },
+  "sample": {
+    "port_window_start": 18000,
+    "port_window_end": 30000,
+    "latency_attempts": 3,
+    "latency_timeout_seconds": 8,
+    "download_timeout_seconds": 15,
+    "site_timeout_seconds": 10,
+    "ready_attempts": 20,
+    "ready_interval_ms": 100
+  },
+  "inbox": {
+    "files": [
+      "snapshot.json",
+      "devices.json",
+      "rules.json"
+    ],
+    "ready_marker": ".ready",
+    "attempted_marker": ".attempted",
+    "lock_file": "inbox.lock",
+    "apply_lock_file": "apply.lock",
+    "work_lock_file": "service-work.lock",
+    "max_entries": 1024,
+    "max_bytes": 67108864
+  },
+  "log": {
+    "level": "warning"
+  },
+  "acl": {
+    "owner_sid": "S-1-5-32-544",
+    "allowed_sids": [
+      "S-1-5-18",
+      "S-1-5-32-544"
+    ],
+    "rights": "FullControl"
+  }
+}

@@ -1,0 +1,10 @@
+@LOG_DIR@/guard.log {
+    su root root
+    daily
+    maxsize 1M
+    rotate 5
+    missingok
+    notifempty
+    compress
+    copytruncate
+}

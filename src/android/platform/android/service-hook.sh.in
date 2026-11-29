@@ -1,0 +1,5 @@
+#!/system/bin/sh
+# service.d runs in late_start, after storage and services are available.
+# post-fs-data.d is too early and can block boot; it is not used.
+# Rendered by install.sh / upgrade.sh from @SYSTEM_BIN@ and @PREFIX@.
+exec @SYSTEM_BIN@/sh @PREFIX@/platform/android/guard.sh --supervise

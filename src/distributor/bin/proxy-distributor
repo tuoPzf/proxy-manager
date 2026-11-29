@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Thin entrypoint: controller pipeline (fetch by default, --apply to publish)."""
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'lib'))
+
+from controller import main  # noqa: E402
+
+if __name__ == '__main__':
+    sys.exit(main())

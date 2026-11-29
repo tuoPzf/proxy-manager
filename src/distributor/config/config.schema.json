@@ -1,0 +1,202 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "proxy-distributor configuration",
+  "description": "Host-specific values for one installation. Every key is required: there is no code-side fallback, so an absent key or a typo fails validation instead of silently taking a default. config/config.example.json is the complete starting point.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "install",
+    "python",
+    "units",
+    "schedule",
+    "controller",
+    "engine",
+    "sources",
+    "transport",
+    "platform",
+    "local_temp",
+    "snapshot"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root", "state", "config", "units"],
+      "properties": {
+        "root": {"type": "string", "minLength": 1, "pattern": "^/"},
+        "state": {"type": "string", "minLength": 1, "pattern": "^/"},
+        "config": {"type": "string", "minLength": 1, "pattern": "^/"},
+        "units": {"type": "string", "minLength": 1, "pattern": "^/"}
+      }
+    },
+    "python": {"type": "string", "minLength": 1, "pattern": "^/"},
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service", "timer"],
+      "properties": {
+        "service": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@:-]*\\.service$"},
+        "timer": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@:-]*\\.timer$"}
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["on_boot", "period", "random_delay", "timeout_start", "timeout_stop"],
+      "properties": {
+        "on_boot": {"$ref": "#/definitions/systemd_time"},
+        "period": {"$ref": "#/definitions/systemd_time"},
+        "random_delay": {"$ref": "#/definitions/systemd_time"},
+        "timeout_start": {"$ref": "#/definitions/systemd_time"},
+        "timeout_stop": {"$ref": "#/definitions/systemd_time"}
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["parallel", "wait_apply", "lock_name", "old_writer_units", "devices_file", "rules_file"],
+      "properties": {
+        "parallel": {"type": "integer", "minimum": 1, "maximum": 3},
+        "wait_apply": {"type": "integer", "minimum": 0},
+        "lock_name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+        "old_writer_units": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@:-]*$"}},
+        "devices_file": {"type": "string", "minLength": 1},
+        "rules_file": {"type": "string", "minLength": 1}
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shell", "jq", "validate", "sample", "score", "jq_lib"],
+      "properties": {
+        "shell": {"type": "string", "minLength": 1},
+        "jq": {"type": "string", "minLength": 1},
+        "validate": {"type": "string", "minLength": 1},
+        "sample": {"type": "string", "minLength": 1},
+        "score": {"type": "string", "minLength": 1},
+        "jq_lib": {"type": "string", "minLength": 1}
+      }
+    },
+    "sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["private_dir", "run_prefix", "manifest"],
+      "properties": {
+        "private_dir": {"type": "string", "minLength": 1, "pattern": "^/"},
+        "run_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
+        "manifest": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"},
+        "egress": {"$ref": "#/definitions/egress"}
+      }
+    },
+    "transport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["methods", "ansible"],
+      "properties": {
+        "methods": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"enum": ["ansible", "ssh", "winrm", "local"]}
+        },
+        "ansible": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["inventory", "known_hosts", "local_hosts", "default_port", "default_user", "default_key"],
+          "properties": {
+            "inventory": {"type": "string", "minLength": 1},
+            "known_hosts": {"type": "string", "minLength": 1},
+            "local_hosts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "default_port": {"type": "string", "pattern": "^[0-9]{1,5}$"},
+            "default_user": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$"},
+            "default_key": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["linux", "android", "windows"],
+      "properties": {
+        "linux": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["package_root", "stage_dir", "stage_prefix", "jq"],
+          "properties": {
+            "package_root": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "stage_dir": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "stage_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
+            "jq": {"type": "string", "minLength": 1}
+          }
+        },
+        "android": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["package_root", "stage_dir", "stage_prefix", "busybox", "jq"],
+          "properties": {
+            "package_root": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "stage_dir": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "stage_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
+            "busybox": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "jq": {"type": "string", "minLength": 1, "pattern": "^/"}
+          }
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["package_root", "stage_prefix", "backup_prefix", "publisher_prefix", "contract_file"],
+          "properties": {
+            "package_root": {"type": "string", "minLength": 1},
+            "stage_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
+            "backup_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
+            "publisher_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
+            "contract_file": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"}
+          }
+        }
+      }
+    },
+    "local_temp": {"type": "string", "minLength": 1, "pattern": "^/"},
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["batch_size", "parallel", "max_selected"],
+      "properties": {
+        "batch_size": {"type": "integer", "minimum": 1, "maximum": 128},
+        "parallel": {"type": "integer", "minimum": 1, "maximum": 128},
+        "max_selected": {"type": "integer", "minimum": 1, "maximum": 4096}
+      }
+    }
+  },
+  "definitions": {
+    "systemd_time": {
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+)?(us|ms|s|min|m|h|d|w)?$"
+    },
+    "egress": {
+      "description": "How the fetch stage reaches the subscription host. Mode none goes direct; socks5 and http require host and port.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {"const": "none"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "host", "port"],
+          "properties": {
+            "mode": {"enum": ["socks5", "http"]},
+            "host": {"type": "string", "minLength": 1, "maxLength": 253,
+                     "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        }
+      ]
+    }
+  }
+}

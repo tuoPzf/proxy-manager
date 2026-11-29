@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Device inventory",
+  "type": "object",
+  "required": ["schema_version", "devices"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "devices": {"type": "array", "items": {"$ref": "#/definitions/device"}}
+  },
+  "definitions": {
+    "relative_ref": {
+      "type": "object",
+      "required": ["ref"],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "A JSON fragment basename in the same directory, with no consecutive dots.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.json$",
+          "not": {"pattern": "^[\\s\\S]*(?:\\.\\.|[\\r\\n])[\\s\\S]*$"}
+        }
+      }
+    },
+    "object_array": {"type": "array", "items": {"type": "object"}},
+    "absolute_path": {"type": "string", "pattern": "^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\[^/\\\\]+[/\\\\][^/\\\\]+)[^\\x00-\\x1f]*$"},
+    "device": {
+      "type": "object",
+      "required": ["id", "platform", "transport", "commands", "paths", "health_port"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "platform": {"enum": ["linux", "android", "windows"]},
+        "enabled": {"type": "boolean", "default": true},
+        "transport": {
+          "type": "object",
+          "required": ["method", "host"],
+          "properties": {
+            "method": {"enum": ["ansible", "ssh", "winrm", "local"]},
+            "host": {"type": "string", "minLength": 1},
+            "connect": {"description": "Additional connection parameters without credentials."}
+          }
+        },
+        "commands": {
+          "type": "object",
+          "required": ["apply"],
+          "properties": {
+            "apply": {"type": "string", "minLength": 1},
+            "status": {"type": "string", "minLength": 1}
+          }
+        },
+        "paths": {
+          "type": "object",
+          "required": ["config", "state", "package"],
+          "properties": {
+            "config": {"$ref": "#/definitions/absolute_path"},
+            "state": {"$ref": "#/definitions/absolute_path"},
+            "package": {"$ref": "#/definitions/absolute_path"}
+          }
+        },
+        "health_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "owner_rules": {
+          "oneOf": [{"$ref": "#/definitions/object_array"}, {"$ref": "#/definitions/relative_ref"}]
+        },
+        "inbounds": {
+          "oneOf": [{"$ref": "#/definitions/object_array"}, {"$ref": "#/definitions/relative_ref"}]
+        },
+        "dns": {
+          "oneOf": [
+            {
+              "type": "object",
+              "not": {"required": ["ref"]},
+              "properties": {
+                "servers": {"type": "array", "items": {"type": ["string", "object"]}},
+                "hosts": {"type": "object"}
+              }
+            },
+            {"$ref": "#/definitions/relative_ref"}
+          ]
+        }
+      }
+    }
+  }
+}

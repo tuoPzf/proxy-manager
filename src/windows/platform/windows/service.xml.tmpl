@@ -1,0 +1,20 @@
+<!-- WinSW service definition template. Every element below is a placeholder that
+     install.ps1 fills from config/package.config.json; this file contains no
+     deployment path, service name or timeout. Two services are rendered from it:
+     the supervisor and the Xray runtime. WinSW requires the executable wrapper
+     and its configuration to share a base name in the same directory, which
+     install.ps1 preserves by writing <bin>\<service>.exe and <bin>\<service>.xml. -->
+<service>
+  <id>@SERVICE_ID@</id>
+  <name>@SERVICE_NAME@</name>
+  <description>@SERVICE_DESCRIPTION@</description>
+  <executable>@EXECUTABLE@</executable>
+  <arguments>@ARGUMENTS@</arguments>
+  <workingdirectory>@WORKING_DIRECTORY@</workingdirectory>
+  <logpath>@LOG_PATH@</logpath>
+  <log mode="@LOG_MODE@">
+    <sizeThreshold>@LOG_SIZE_KB@</sizeThreshold>
+    <keepFiles>@LOG_KEEP_FILES@</keepFiles>
+  </log>
+  <stoptimeout>@STOP_TIMEOUT@</stoptimeout>
+</service>

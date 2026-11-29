@@ -1,0 +1,15 @@
+[Unit]
+Description=Schedule proxy snapshot distribution
+
+[Timer]
+# One catch-up run after boot. OnBootSec is a one-shot monotonic trigger, so it
+# does not fire again while the machine stays up.
+OnBootSec=@ON_BOOT@
+# Steady state: the next run starts one period after the previous one finished.
+# OnBootSec and OnUnitInactiveSec never fire at the same moment.
+OnUnitInactiveSec=@PERIOD@
+RandomizedDelaySec=@RANDOM_DELAY@
+Unit=@SERVICE@
+
+[Install]
+WantedBy=timers.target

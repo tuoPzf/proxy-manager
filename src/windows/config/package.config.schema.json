@@ -1,0 +1,184 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "package.config.schema.json",
+  "title": "proxy-package Windows configuration keys",
+  "description": "Documents every key lib/paths.ps1 accepts in config/package.config.json. The property tree below is the drift reference: install.ps1 (through Get-Package) rejects an unknown key, and the delivery tests compare this tree against the defaults table in lib/paths.ps1. Values in package.config.example.json are the shipped defaults; none of them is a compiled-in path. install_root is optional: when absent it is derived from [Environment]::GetFolderPath('CommonApplicationData') + '\\proxy-package', so any drive letter or prefix works without a code change.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["device"],
+  "definitions": {
+    "path": {
+      "type": "string",
+      "x-kind": "path",
+      "minLength": 3,
+      "pattern": "^(?:[A-Za-z]:\\\\|\\\\\\\\)[^\\x00-\\x1f\"<>|*?;]+$",
+      "description": "Absolute Windows path with no '..' segment and no shell metacharacters."
+    },
+    "filename": {
+      "type": "string",
+      "x-kind": "filename",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "sid": {
+      "type": "string",
+      "x-kind": "sid",
+      "pattern": "^S-1(-[0-9]{1,10}){1,15}$"
+    }
+  },
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1, "description": "Optional format marker; only 1 is accepted."},
+    "install_root": {
+      "$ref": "#/definitions/path",
+      "description": "Absolute install root. Optional; default is the CommonApplicationData folder plus '\\proxy-package'. Must not be a drive root or a system directory."
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "x-kind": "device",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "description": "Device id this installation serves; must name the Windows entry in devices.json."
+        }
+      }
+    },
+    "paths": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "state": {"$ref": "#/definitions/path", "description": "State directory (applied.json, pending.json, locks, device-id). Must live below install_root."},
+        "inbox": {"$ref": "#/definitions/path", "description": "Publisher-owned inbox directory. Must live below install_root."},
+        "config": {"$ref": "#/definitions/path", "description": "Live Xray configuration this package owns and replaces transactionally."},
+        "package_config": {"$ref": "#/definitions/path", "description": "Installed copy of this configuration file."},
+        "logs": {"$ref": "#/definitions/path", "description": "WinSW service log directory."},
+        "bin": {"$ref": "#/definitions/path", "description": "Directory holding the WinSW wrappers and their XML."},
+        "lib": {"$ref": "#/definitions/path", "description": "Directory holding lib/*.ps1 and lib/jq."},
+        "platform": {"$ref": "#/definitions/path", "description": "Platform adapter directory (reload.ps1, service.xml.tmpl)."}
+      }
+    },
+    "binaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "xray": {"$ref": "#/definitions/path", "description": "Xray executable."},
+        "jq": {"$ref": "#/definitions/path", "description": "jq executable."},
+        "curl": {"$ref": "#/definitions/path", "description": "curl executable used by probes."},
+        "winsw": {"$ref": "#/definitions/path", "description": "WinSW executable copied to bin\\<service>.exe."},
+        "powershell": {"$ref": "#/definitions/path", "description": "Windows PowerShell 5.1 executable; default is SystemRoot."},
+        "sc": {"$ref": "#/definitions/path", "description": "sc.exe used for failure actions; default is SystemRoot."}
+      }
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "supervisor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {"$ref": "#/definitions/filename", "description": "Service id of the supervisor; must differ from services.xray.name."},
+            "description": {"type": "string", "x-kind": "text", "pattern": "^[A-Za-z0-9 ._:/@+=,\\-]{0,200}$"}
+          }
+        },
+        "xray": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {"$ref": "#/definitions/filename", "description": "Service id of the Xray runtime."},
+            "description": {"type": "string", "x-kind": "text", "pattern": "^[A-Za-z0-9 ._:/@+=,\\-]{0,200}$"}
+          }
+        },
+        "start_type": {"type": "string", "x-kind": "enum", "enum": ["Automatic", "Manual", "Disabled"]},
+        "xray_start_type": {"type": "string", "x-kind": "enum", "enum": ["Automatic", "Manual", "Disabled"]},
+        "log_mode": {"type": "string", "x-kind": "enum", "enum": ["roll-by-size", "roll", "roll-by-time"], "description": "WinSW <log mode> attribute."},
+        "log_size_kb": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 1048576},
+        "log_keep": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 100},
+        "stop_timeout": {"type": "string", "x-kind": "timeout", "pattern": "^[0-9]{1,5} (sec|min)$", "description": "WinSW <stoptimeout>, for example '15 sec'."},
+        "recovery_actions": {"type": "string", "x-kind": "actions", "pattern": "^[a-z]+/[0-9]{1,7}(/[a-z]+/[0-9]{1,7})*$", "description": "sc failure actions list, for example 'restart/30000/restart/120000'."},
+        "recovery_reset_seconds": {"type": "integer", "x-kind": "int", "minimum": 0, "maximum": 2592000}
+      }
+    },
+    "supervisor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "poll_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 300},
+        "health_interval_seconds": {"type": "integer", "x-kind": "int", "minimum": 30, "maximum": 86400},
+        "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 5, "maximum": 3600},
+        "reload_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 5, "maximum": 3600}
+      }
+    },
+    "apply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jq_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 5000, "maximum": 600000},
+        "settle_seconds": {"type": "integer", "x-kind": "int", "minimum": 0, "maximum": 600, "description": "Wait between installing a candidate and probing it; the observatory needs its first probe."},
+        "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 600},
+        "health_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
+        "reload_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
+        "xray_test_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
+        "sample_timeout_base_ms": {"type": "integer", "x-kind": "int", "minimum": 60000, "maximum": 10800000},
+        "sample_timeout_per_node_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 600000},
+        "sample_timeout_max_ms": {"type": "integer", "x-kind": "int", "minimum": 60000, "maximum": 21600000}
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "probe_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 3600},
+        "probe_max_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 120},
+        "retry_delay_seconds": {"type": "integer", "x-kind": "int", "minimum": 0, "maximum": 60},
+        "latency_codes": {"type": "array", "x-kind": "codes", "minItems": 1, "items": {"type": "integer", "minimum": 100, "maximum": 599}}
+      }
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "port_window_start": {"type": "integer", "x-kind": "int", "minimum": 1024, "maximum": 65535},
+        "port_window_end": {"type": "integer", "x-kind": "int", "minimum": 1025, "maximum": 65536},
+        "latency_attempts": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 10},
+        "latency_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 120},
+        "download_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 300},
+        "site_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 120},
+        "ready_attempts": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 200},
+        "ready_interval_ms": {"type": "integer", "x-kind": "int", "minimum": 10, "maximum": 5000}
+      }
+    },
+    "inbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": {"type": "array", "x-kind": "files", "minItems": 1, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.json$"}},
+        "ready_marker": {"type": "string", "x-kind": "marker", "pattern": "^\\.[A-Za-z0-9_-]{1,63}$"},
+        "attempted_marker": {"type": "string", "x-kind": "marker", "pattern": "^\\.[A-Za-z0-9_-]{1,63}$"},
+        "lock_file": {"$ref": "#/definitions/filename"},
+        "apply_lock_file": {"$ref": "#/definitions/filename"},
+        "work_lock_file": {"$ref": "#/definitions/filename"},
+        "max_entries": {"type": "integer", "x-kind": "int", "minimum": 8, "maximum": 65536},
+        "max_bytes": {"type": "integer", "x-kind": "int", "minimum": 1048576, "maximum": 1073741824}
+      }
+    },
+    "log": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": {"type": "string", "x-kind": "enum", "enum": ["debug", "info", "warning", "error"], "description": "Xray loglevel written into a new base configuration."}
+      }
+    },
+    "acl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner_sid": {"$ref": "#/definitions/sid"},
+        "allowed_sids": {"type": "array", "x-kind": "sids", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/definitions/sid"}},
+        "rights": {"type": "string", "x-kind": "enum", "enum": ["FullControl", "Modify", "ReadAndExecute"]}
+      }
+    }
+  }
+}

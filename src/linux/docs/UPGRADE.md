@@ -1,0 +1,87 @@
+# 升级
+
+升级替换已安装树中的代码，不碰操作者数据，也不重启运行中的服务。
+
+## 替换范围
+
+只替换以下相对路径，内容一律来自新 bundle 的 manifest：
+
+```
+core/  schema/  platform/  bin/  lib/  VERSION
+```
+
+其余保持不变：
+
+- `STATE_DIR` — applied 状态、上一份可用配置、pending 事务、device id 与锁；
+- `INBOX_DIR` — 已发布的 bundle 及其 `.ready` / `.attempted` 标记；
+- `PREFIX/config/package.conf` — 操作者配置。
+
+文档、配置示例与配置 schema 随 bundle 交付，但升级不会重新发布它们。若已安装主机上需要更新，先删掉旧副本再用 `bin/install.sh` 重装，或有意识地直接编辑已安装文件。
+
+## 过程
+
+在新 bundle 目录执行：
+
+```
+bin/upgrade.sh --source . --prefix /opt/proxy-package --dry-run
+bin/upgrade.sh --source . --prefix /opt/proxy-package
+```
+
+`--prefix` 指定已安装树，其 `config/package.conf` 提供本次运行使用的全部路径。`--source` 是新 bundle（缺省为脚本所在目录）。`--dry-run` 列出会变化的文件与版本变化，不写任何内容。
+
+首次写入之前检查：
+
+- bundle manifest 校验通过，且没有未列出的 payload 文件；
+- `state/installed.manifest` 存在，说明包确实装在本地；
+- `state/pending.json` 不存在（没有未结算的 apply）；
+- `INBOX_DIR/.ready` 与 `INBOX_DIR/.attempted` 不存在；
+- 没有其他 install/upgrade 持有 `state/install.lock.d`，且没有 apply 在运行（`state/apply.lock.d` 不是 busy）。
+
+## 事务
+
+1. 待替换的文件复制到 `STATE_DIR/upgrade-backup/<token>/tree/`，并记录到 `manifest.before`（`sha256 mode path`）。
+2. 首次替换之前发布 `STATE_DIR/upgrade.json`，`phase=in-progress`。
+3. 每个文件先写同目录临时文件，设置 manifest 权限、`chown 0:0`，再 rename 到位；随后对整个替换集合重新计算哈希。
+4. 重写 `state/installed.manifest`：替换集合之外的条目保留，替换集合内的条目取自新 manifest。
+5. 写入 `manifest.after`，journal 转为 `phase=complete`。
+
+任一步失败都会按 `manifest.before` 逐文件回放、删除本次升级新建的文件，并重新哈希整棵树。退出码：
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 升级完成；替换集合已按新 manifest 验证 |
+| 1 | 拒绝；除锁之外没有写入 |
+| 2 | 已回滚；树哈希回到 `manifest.before` |
+| 3 | 回滚未确认；备份与两份 manifest 保留待查 |
+
+备份目录与 `upgrade.json` 在成功后同样保留，作为改动证据。确认不再需要后手动删除。
+
+## 运行中的服务
+
+升级不重启 guard、timer 或 Xray。运行中的 guard 继续执行已加载的代码；下一次 apply 或 reload 才使用新代码。若新 bundle 改动的行为必须立即生效，显式重启 unit：
+
+```
+systemctl restart UNIT_PREFIX.service
+systemctl restart UNIT_PREFIX.timer
+```
+
+## Unit 模板
+
+`platform/linux/units/*.in` 与 `logrotate.conf.in` 作为代码被替换，但 `SYSTEMD_UNIT_DIR` 与 `LOGROTATE_DIR` 中已渲染的文件不会由升级重写：已安装的 unit 可能被主机上的人改过。若模板现在的渲染结果不同，`bin/upgrade.sh` 会报告，并把决定留给操作者：
+
+```
+bin/install.sh --update-units
+```
+
+该路径只在已渲染文件的当前字节仍与 `state/installed.manifest` 记录一致时才替换；被改过的 unit 会被拒绝。之后重跑 `systemctl daemon-reload`（安装器会做）。
+
+## 手工回滚
+
+升级成功后若主机必须回到旧代码，备份树加 `manifest.before` 就足够：
+
+```
+cd /opt/proxy-package/state/upgrade-backup/<token>
+# manifest.before 每行：sha256 mode /absolute/path
+```
+
+从 `tree/` 逐个复制回原位，恢复记录的权限并核对 sha256。旧 bundle 仍在时更简单的路径是 `bin/uninstall.sh` 之后重装旧 bundle；`STATE_DIR`、`INBOX_DIR` 与 `config/package.conf` 在两次操作中都保留。

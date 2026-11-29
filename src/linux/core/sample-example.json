@@ -1,0 +1,17 @@
+[
+  {
+    "tag": "proxy-measurement-example",
+    "country": "US",
+    "ip": "192.0.2.10",
+    "rtt": 0.18,
+    "speed": 780000,
+    "latency_successes": 3,
+    "download_successes": 2,
+    "reliability": 1,
+    "eligible": true,
+    "sites": {"claude": true, "gemini": false, "github": true, "openai": true, "steam": true},
+    "http": {"claude": "401", "gemini": "403", "github": "200", "openai": "401", "steam": "200"},
+    "site_attempts": {"claude": 3, "gemini": 2, "github": 1, "openai": 3, "steam": 1},
+    "site_successes": {"claude": 3, "gemini": 1, "github": 1, "openai": 3, "steam": 1}
+  }
+]

@@ -1,0 +1,116 @@
+# proxy-agent-linux 设备端包
+
+一台 Linux 主机上的代理控制面包：收件箱（inbox）驱动的 apply 事务、健康守护、渲染出的 systemd unit 与一个 logrotate 片段。所有路径、unit 名称和数值上限都来自 `config/package.conf`；代码中不含任何部署路径。
+
+## 目录
+
+```
+VERSION                    已安装的包版本
+MANIFEST.sha256            payload 每个文件的 sha256、权限与相对路径
+bin/install.sh             校验 bundle、发布代码、渲染 unit、daemon-reload
+bin/upgrade.sh             只替换代码，带 manifest.before/after 与回滚
+bin/uninstall.sh           删除哈希匹配的受管文件，保留操作者数据
+bin/status.sh              key=value 或 --json 状态输出
+bin/apply.sh               core/apply.sh 的入口（供 apply unit 调用）
+lib/common.sh              文件、权限、manifest 与发布辅助函数
+lib/paths.sh               package.conf 解析、校验、派生与 unit 渲染
+lib/lock.sh                唯一的锁实现（pid/starttime/boot_id 记录）
+lib/json.sh                status 使用的 jq 读取函数
+core/apply.sh              一次 inbox bundle 的事务化 apply
+core/sample.sh             apply 使用的探针调度
+core/check-pools.sh        针对已生效配置的健康探测
+core/validate.sh           devices/rules/snapshot 的 schema 校验器
+core/*.jq                  校验、规范 JSON、评分与配置构建
+schema/                    devices、rules 与 snapshot 的 JSON Schema
+platform/linux/            guard、健康与 reload 钩子及 unit 模板
+config/package.conf.example      操作者配置模板
+config/package.conf.schema.json  lib/paths.sh 强制的键集合
+docs/                      本文件、INSTALL.md 与 UPGRADE.md
+```
+
+安装后同一棵树位于 `PREFIX` 之下；unit 渲染进 `SYSTEMD_UNIT_DIR`，logrotate 片段渲染进 `LOGROTATE_DIR`。
+
+## 配置
+
+`config/package.conf` 是 root 所有的 `KEY=VALUE` 文件，权限 0600 或 0400。它按固定键白名单逐行解析，从不被 source，任何值都不交给 shell 求值。值限定在 `[A-Za-z0-9._:/@+=,-]`，因此无法注入引号、换行或第二条赋值。缺键、未知键、重复键或类型不符的键会在写入任何内容之前终止调用方。
+
+键与 `lib/paths.sh` 的声明顺序一致：
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `PREFIX` | 路径 | 包安装根目录 |
+| `STATE_DIR` | 路径 | `PREFIX` 之下权限 0700 的私有状态目录 |
+| `INBOX_DIR` | 路径 | 控制端发布用的输入目录（收件箱 inbox） |
+| `LOG_DIR` | 路径 | guard 日志目录 |
+| `XRAY_CONFIG` | 路径 | 本包接管的 Xray 配置文件 |
+| `XRAY_BIN`、`JQ_BIN`、`CURL_BIN`、`SS_BIN`、`TIMEOUT_BIN`、`FLOCK_BIN`、`SYSTEMCTL_BIN` | 可执行文件 | 工具的绝对路径 |
+| `SYSTEMD_UNIT_DIR`、`LOGROTATE_DIR` | 路径 | 渲染目标目录 |
+| `XRAY_UNIT` | unit | 已存在的 Xray unit；本包从不创建或启用它 |
+| `UNIT_PREFIX` | 名称 | 本包自有的三个 unit 的前缀 |
+| `PLATFORM` | 名称 | `PREFIX/platform/` 下的适配器目录 |
+| `GUARD_TICK` | 整数 1..86400 | 守护间隔（秒），同时渲染进 guard unit |
+| `HEALTH_TIMEOUT` | 整数 1..3600 | 探测超时（秒） |
+| `APPLY_SETTLE_SECONDS` | 整数 0..600 | 安装候选配置到探测之间的等待（秒） |
+| `SAMPLE_PORT_WINDOW_START` | 整数 | 探针端口窗口起始（含） |
+| `SAMPLE_PORT_WINDOW_END` | 整数 | 探针端口窗口结束（不含） |
+
+没有 `HEALTH_PORT` 键：健康端口是设备属性（`devices.json` 中的 `health_port`），出现在内建的 `pm-health-socks` 入站里。`core/apply.sh` 从设备条目读取它，`check-pools.sh` 从入站读取它。
+
+`config/package.conf.schema.json` 记录同一组键。`bin/install.sh` 会比较两份列表，两者不一致时拒绝安装，因此 schema 不会与解析器脱节。
+
+## Unit
+
+`platform/linux/units/*.in` 是模板。安装器按配置值把它们渲染为：
+
+- `UNIT_PREFIX.service` — 健康守护（`--tick GUARD_TICK`）
+- `UNIT_PREFIX-apply.service` — 对已发布 inbox bundle 执行一次性 apply
+- `UNIT_PREFIX.timer` — 每分钟检查 `INBOX_DIR/.ready`
+
+`platform/linux/logrotate.conf.in` 渲染为 `LOGROTATE_DIR/UNIT_PREFIX`。
+
+源码模板不含绝对部署路径；渲染出的 unit 是派生产物，记录在 `state/installed.manifest` 中，替换它必须走 `bin/install.sh --update-units`。因此修改 `GUARD_TICK` 需要重新渲染：guard unit 把 tick 显式传参，`guard.sh` 在 unit 中的值与配置中的值不一致时拒绝运行。
+
+## 运行职责
+
+- `core/apply.sh` 是运行期 Xray 配置与 `state/applied.json` 的唯一写入方。`state/pending.json` 存在时它拒绝运行；事务失败时要么恢复上一份可用字节，要么留下明确的未确认状态。
+- `platform/linux/guard.sh` 探测健康，每次失败 reload 一次 Xray；它持有与 apply 相同的 `state/apply.lock.d` 记录，两者不会重叠。
+- `platform/linux/reload.sh` 对 `XRAY_UNIT` 执行 `systemctl try-restart`，随后确认 unit 处于 active。
+- `platform/linux/health.sh` 只读：退出码 0 健康、2 降级（按设计 fail-closed）、1 失败、125 前置条件不可用。
+
+## 退出码
+
+`install.sh`：0 已安装或完全一致，1 拒绝且未改动任何内容。
+
+`upgrade.sh`：0 升级完成，1 拒绝，2 已回滚并验证，3 回滚未确认（备份与两份 manifest 保留在 `STATE_DIR/upgrade-backup/`）。
+
+`apply.sh`：0 已应用或跳过，75 apply 锁忙，其余为 core 的失败码（apply unit 把 75 视为正常退出）。
+
+`uninstall.sh`：0 已删除（或无可删除），1 拒绝。
+
+## 状态
+
+`bin/status.sh` 每行输出一个键；`--json` 把同样的键输出为一个对象。键：`prefix`、`version`、`platform`、`device`、`xray_unit`、`xray_config`、`state_dir`、`inbox_dir`、`applied_version`、`applied_snapshot_id`、`last_result`、`last_error`、`pending`、`inbox_ready`、`inbox_attempted`、`service`、`apply_service`、`timer`、`lock_apply`、`lock_install`。
+
+## 无回归套件时的验证
+
+本包不附回归套件，payload 中也没有 `core/test/` 目录。早期按平台划分的测试装置为一份 Linux 包已不再需要的投递路径复制了多份夹具，保留它只会让同一组断言在每个平台各存一份。验证改为针对文档化契约执行：
+
+```
+for f in bin/*.sh lib/*.sh core/*.sh platform/linux/*.sh; do sh -n "$f" || exit 1; done
+jq -n -L core -jr 'include "canonical-json"; 1' >/dev/null
+jq -n -L core -L schema --arg kind snapshot -f core/validate-input.jq </dev/null >/dev/null 2>&1
+[ $? -ne 3 ] || exit 1
+echo '[]' | jq -n -L core -f core/score.jq >/dev/null 2>&1
+[ $? -ne 3 ] || exit 1
+jq -n -L core --slurpfile snapshot /dev/null --slurpfile rules /dev/null \
+    --slurpfile devices /dev/null --slurpfile measurements /dev/null \
+    -f core/build.jq /dev/null >/dev/null 2>&1
+[ $? -ne 3 ] || exit 1
+for f in config/*.json schema/*.json core/sample-example.json; do jq -e . "$f" >/dev/null || exit 1; done
+systemd-analyze verify <rendered units>
+bin/install.sh --config FILE   # 指到临时 PREFIX
+bin/status.sh --json
+bin/uninstall.sh
+```
+
+install/status/uninstall 这一串是端到端检查：证明 manifest、渲染器、安装器、记录器与卸载器对同一文件集合的判断一致，且没有写到临时 `PREFIX` 以外的路径。

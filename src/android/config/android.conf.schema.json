@@ -1,0 +1,133 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "android.conf.schema.json",
+  "title": "proxy-package Android configuration keys",
+  "description": "Documents every key lib/paths.sh accepts in config/android.conf. bin/install.sh compares this required list against lib/paths.sh and refuses an installation where the two drift. The example values live in android.conf.example; none of them is a compiled-in default.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "PHONE_ROOT",
+    "PREFIX",
+    "STATE_DIR",
+    "INBOX_DIR",
+    "LOG_DIR",
+    "XRAY_BIN",
+    "JQ_BIN",
+    "BUSYBOX_BIN",
+    "SYSTEM_BIN",
+    "SERVICE_D_DIR",
+    "HOOK_NAME",
+    "SSHD_BIN",
+    "SSHD_CONFIG",
+    "SSHD_LIB",
+    "SSHD_PORT",
+    "SOCKS_PORT",
+    "HTTP_PORT",
+    "HEALTH_PORT",
+    "TPROXY_PORT",
+    "FW_MARK",
+    "FW_TABLE",
+    "FW_PRIORITY",
+    "FW_CLEAR_MARK",
+    "FW_SET_MARK",
+    "FW_CONNMASK",
+    "FW_ALIAS_SOCKS_PORT",
+    "FW_ALIAS_HTTP_PORT",
+    "FW_ALIAS_HEALTH_PORT",
+    "EXEMPT_UIDS",
+    "EXEMPT_DESTS",
+    "GUARD_TICK",
+    "HEALTH_TIMEOUT",
+    "APPLY_SETTLE_SECONDS",
+    "SSHD_RETRY_SECONDS",
+    "ATTEMPTED_ORPHAN_SECONDS",
+    "SAMPLE_PORT_WINDOW_START",
+    "SAMPLE_PORT_WINDOW_END"
+  ],
+  "definitions": {
+    "absolute_path": {
+      "type": "string",
+      "x-kind": "absolute-path",
+      "pattern": "^/[A-Za-z0-9._@+/,:-]*$",
+      "description": "Absolute path; no whitespace, quotes, '$', backslash or '..'."
+    },
+    "executable_path": {
+      "type": "string",
+      "x-kind": "executable-path",
+      "pattern": "^/[A-Za-z0-9._@+/,:-]*$",
+      "description": "Absolute path of an executable this package invokes."
+    },
+    "mark_masked": {
+      "type": "string",
+      "x-kind": "mark-masked",
+      "pattern": "^0x[0-9A-Fa-f]+/0x[0-9A-Fa-f]+$",
+      "description": "Hex fwmark value with a hex mask, e.g. 0xVALUE/0xMASK."
+    },
+    "mark_plain": {
+      "type": "string",
+      "x-kind": "mark-plain",
+      "pattern": "^0x[0-9A-Fa-f]+$",
+      "description": "Hex value without a mask."
+    },
+    "uint": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 0,
+      "maximum": 65536
+    }
+  },
+  "properties": {
+    "PHONE_ROOT": {"$ref": "#/definitions/absolute_path", "description": "Root of the phone service tree."},
+    "PREFIX": {"$ref": "#/definitions/absolute_path", "description": "Installed package root, below PHONE_ROOT."},
+    "STATE_DIR": {"$ref": "#/definitions/absolute_path", "description": "Private 0700 state directory below PHONE_ROOT."},
+    "INBOX_DIR": {"$ref": "#/definitions/absolute_path", "description": "Controller-published input directory."},
+    "LOG_DIR": {"$ref": "#/definitions/absolute_path", "description": "Guard/firewall log directory."},
+    "XRAY_BIN": {"$ref": "#/definitions/executable_path", "description": "Xray binary."},
+    "JQ_BIN": {"$ref": "#/definitions/executable_path", "description": "jq binary."},
+    "BUSYBOX_BIN": {"$ref": "#/definitions/executable_path", "description": "BusyBox binary used for all shell tools."},
+    "SYSTEM_BIN": {"$ref": "#/definitions/absolute_path", "description": "Android system tool directory (sh, ss, curl, iptables, ip, sysctl)."},
+    "SERVICE_D_DIR": {"$ref": "#/definitions/absolute_path", "description": "Magisk service.d hook directory."},
+    "HOOK_NAME": {
+      "type": "string",
+      "x-kind": "hook-name",
+      "pattern": "^[a-z][a-z0-9-]{0,47}$",
+      "description": "Base name of the rendered boot hook (without .sh)."
+    },
+    "SSHD_BIN": {"$ref": "#/definitions/executable_path", "description": "Phone sshd binary."},
+    "SSHD_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Phone sshd configuration (read only for the port)."},
+    "SSHD_LIB": {"$ref": "#/definitions/absolute_path", "description": "Library directory for the phone sshd."},
+    "SSHD_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Optional sshd port to supervise, 1..65535. Empty or absent means: read the Port line of SSHD_CONFIG. When neither yields a port the guard logs sshd=port-unknown and starts nothing."},
+    "SOCKS_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback SOCKS listener."},
+    "HTTP_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback HTTP listener."},
+    "HEALTH_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Health probe listener (pm-health-socks)."},
+    "TPROXY_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Transparent proxy listener."},
+    "FW_MARK": {"$ref": "#/definitions/mark_masked", "description": "Capture fwmark and mask."},
+    "FW_TABLE": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 2147483647, "description": "Routing table used by the capture rule."},
+    "FW_PRIORITY": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 32765, "description": "ip rule priority."},
+    "FW_CLEAR_MARK": {"$ref": "#/definitions/mark_masked", "description": "Mark written for exempt traffic."},
+    "FW_SET_MARK": {"$ref": "#/definitions/mark_masked", "description": "Mark written for captured traffic."},
+    "FW_CONNMASK": {"$ref": "#/definitions/mark_plain", "description": "Connection-mark mask."},
+    "FW_ALIAS_SOCKS_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for socks."},
+    "FW_ALIAS_HTTP_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for http."},
+    "FW_ALIAS_HEALTH_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for health."},
+    "EXEMPT_UIDS": {
+      "type": "string",
+      "x-kind": "uid-list",
+      "pattern": "^[0-9 -]+$",
+      "description": "Space-separated owner uids or lo-hi ranges that bypass capture."
+    },
+    "EXEMPT_DESTS": {
+      "type": "string",
+      "x-kind": "dest-list",
+      "pattern": "^[0-9A-Fa-f:./ ]+$",
+      "description": "Space-separated destination prefixes that bypass capture."
+    },
+    "GUARD_TICK": {"type": "integer", "x-kind": "uint", "minimum": 5, "maximum": 86400, "description": "Guard loop interval in seconds."},
+    "HEALTH_TIMEOUT": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 3600, "description": "Probe timeout in seconds."},
+    "APPLY_SETTLE_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 0, "maximum": 600, "description": "Delay between config install and probe."},
+    "SSHD_RETRY_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 86400, "description": "Minimum interval between sshd spawn attempts."},
+    "ATTEMPTED_ORPHAN_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 60, "maximum": 86400, "description": "Quiet window before an orphan inbox attempt is retired."},
+    "SAMPLE_PORT_WINDOW_START": {"type": "integer", "x-kind": "uint", "minimum": 1024, "maximum": 65535, "description": "First probe port (inclusive)."},
+    "SAMPLE_PORT_WINDOW_END": {"type": "integer", "x-kind": "uint", "minimum": 1025, "maximum": 65536, "description": "Probe port window end (exclusive)."}
+  }
+}

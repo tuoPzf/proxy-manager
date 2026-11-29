@@ -1,0 +1,20 @@
+[Unit]
+Description=Proxy package Linux health guard
+Documentation=file:@PREFIX@/docs/README.md
+After=network-online.target @XRAY_UNIT@
+ConditionFileIsExecutable=@PREFIX@/core/check-pools.sh
+StartLimitIntervalSec=10min
+StartLimitBurst=4
+
+[Service]
+Type=simple
+ExecStart=/bin/sh @PREFIX@/platform/linux/guard.sh --tick @GUARD_TICK@
+Restart=on-failure
+RestartSec=30s
+TimeoutStopSec=15s
+UMask=0077
+StandardOutput=append:@LOG_DIR@/guard.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target

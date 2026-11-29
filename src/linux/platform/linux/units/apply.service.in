@@ -1,0 +1,15 @@
+[Unit]
+Description=Apply a locally published proxy package inbox bundle
+After=network-online.target @XRAY_UNIT@
+ConditionPathExists=@INBOX_DIR@/.ready
+ConditionFileIsExecutable=@PREFIX@/core/apply.sh
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh @PREFIX@/bin/apply.sh --published
+TimeoutStartSec=2h
+TimeoutStopSec=30s
+SuccessExitStatus=75
+UMask=0077
+StandardOutput=null
+StandardError=null

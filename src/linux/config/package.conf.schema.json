@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "package.conf.schema.json",
+  "title": "proxy-package Linux configuration keys",
+  "description": "Documents every key lib/paths.sh accepts in config/package.conf. bin/install.sh cross-checks this required list against lib/paths.sh and refuses an installation where the two drift. The example values live in package.conf.example; none of them is a compiled-in default.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "PREFIX",
+    "STATE_DIR",
+    "INBOX_DIR",
+    "LOG_DIR",
+    "XRAY_CONFIG",
+    "XRAY_BIN",
+    "JQ_BIN",
+    "CURL_BIN",
+    "SS_BIN",
+    "TIMEOUT_BIN",
+    "FLOCK_BIN",
+    "SYSTEMCTL_BIN",
+    "SYSTEMD_UNIT_DIR",
+    "LOGROTATE_DIR",
+    "XRAY_UNIT",
+    "UNIT_PREFIX",
+    "PLATFORM",
+    "GUARD_TICK",
+    "HEALTH_TIMEOUT",
+    "APPLY_SETTLE_SECONDS",
+    "SAMPLE_PORT_WINDOW_START",
+    "SAMPLE_PORT_WINDOW_END"
+  ],
+  "definitions": {
+    "absolute_path": {
+      "type": "string",
+      "x-kind": "absolute-path",
+      "pattern": "^/[A-Za-z0-9._@+/,:-]*$",
+      "description": "Absolute path; no whitespace, quotes, '$', backslash or '..'."
+    },
+    "executable_path": {
+      "type": "string",
+      "x-kind": "executable-path",
+      "pattern": "^/[A-Za-z0-9._@+/,:-]*$",
+      "description": "Absolute path of an executable this package invokes."
+    },
+    "directory_path": {
+      "type": "string",
+      "x-kind": "directory-path",
+      "pattern": "^/[A-Za-z0-9._@+/,:-]*$",
+      "description": "Absolute path of a directory this package writes to or reads from."
+    },
+    "uint": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 0,
+      "maximum": 65536
+    }
+  },
+  "properties": {
+    "PREFIX": {"$ref": "#/definitions/directory_path", "description": "Installed package root."},
+    "STATE_DIR": {"$ref": "#/definitions/directory_path", "description": "Private 0700 state directory below PREFIX."},
+    "INBOX_DIR": {"$ref": "#/definitions/directory_path", "description": "Controller-published input directory."},
+    "LOG_DIR": {"$ref": "#/definitions/directory_path", "description": "Guard log directory."},
+    "XRAY_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Live Xray configuration owned by this package."},
+    "XRAY_BIN": {"$ref": "#/definitions/executable_path", "description": "Xray binary."},
+    "JQ_BIN": {"$ref": "#/definitions/executable_path", "description": "jq binary."},
+    "CURL_BIN": {"$ref": "#/definitions/executable_path", "description": "curl binary used by probes."},
+    "SS_BIN": {"$ref": "#/definitions/executable_path", "description": "ss binary used by the sampler."},
+    "TIMEOUT_BIN": {"$ref": "#/definitions/executable_path", "description": "timeout binary used to bound systemctl and probes."},
+    "FLOCK_BIN": {"$ref": "#/definitions/executable_path", "description": "flock binary; presence is probed at install time."},
+    "SYSTEMCTL_BIN": {"$ref": "#/definitions/executable_path", "description": "systemctl binary."},
+    "SYSTEMD_UNIT_DIR": {"$ref": "#/definitions/directory_path", "description": "Where rendered units are published."},
+    "LOGROTATE_DIR": {"$ref": "#/definitions/directory_path", "description": "Where the rendered logrotate fragment is published."},
+    "XRAY_UNIT": {
+      "type": "string",
+      "x-kind": "unit-name",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9@:_.-]*\\.(service|socket|target|path)$",
+      "description": "Existing Xray unit; this package never creates or enables it."
+    },
+    "UNIT_PREFIX": {
+      "type": "string",
+      "x-kind": "unit-prefix",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "Prefix for the three units this package renders and owns."
+    },
+    "PLATFORM": {
+      "type": "string",
+      "x-kind": "platform",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "description": "Adapter directory name below PREFIX/platform/."
+    },
+    "GUARD_TICK": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 86400, "description": "Guard loop interval in seconds."},
+    "HEALTH_TIMEOUT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 3600, "description": "Probe timeout in seconds."},
+    "APPLY_SETTLE_SECONDS": {"$ref": "#/definitions/uint", "minimum": 0, "maximum": 600, "description": "Delay between config install and health probe."},
+    "SAMPLE_PORT_WINDOW_START": {"$ref": "#/definitions/uint", "minimum": 1024, "maximum": 65535, "description": "First probe port (inclusive)."},
+    "SAMPLE_PORT_WINDOW_END": {"$ref": "#/definitions/uint", "minimum": 1025, "maximum": 65536, "description": "Probe port window end (exclusive)."}
+  }
+}
