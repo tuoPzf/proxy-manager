@@ -103,9 +103,9 @@
 
 ## 4. 观测探针
 
-发布之后控制器用 Ansible 模块读取设备：
+发布之后控制器用系统 OpenSSH 客户端读取设备：
 
-- Linux 用 `shell`，Android 用 `raw`，Windows 用 `win_shell`。
+- Linux 用 `ssh` 执行远端 shell 命令（`transport.sudo=true` 时套 `sudo -n sh -c`），Android 用 `ssh ... su -c '<command>'`，Windows 用 `ssh ... powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand <base64>`。
 - 设备只打印一行 `PROXY_RECEIPT:<json>`，包含 `applied_snapshot_id`、`last_result`、`last_error` 以及（Windows）`config_sha256`。
 - POSIX 平台为配置文件打印 `PROXY_HASH:<64 hex>`。
 - 控制器只解析这些标记，只保存白名单字段，忽略流上的其他内容。
@@ -134,6 +134,8 @@
 | `2` | 配置、gate 或内部失败；没有发布任何内容 |
 | `10` | 仅 Windows 发布器：bundle 已发布，本地清理未确认 |
 | `75` | 忙：锁被占用、收件箱忙，或上一次尝试未完成 |
+
+设备以 `75` 退出时，控制器把该设备记为 `publish_status=failed`、`error=inbox-busy`；发布器自身的 `PUBLISH-ERROR:<token>` 按白名单透传，其他非零结果记为 `publish-failed`。
 | `143` | 被 SIGTERM/SIGINT 终止；journal 记 `terminated` |
 
 子阶段退出后控制器的行为：
@@ -166,9 +168,3 @@ Windows 包保持同样的收件箱/领取契约，只是文件名不同，并�
 - rename 之前写 `state\publish-pending.json`，之后写 `state\publish-done.json`。pending 记录没有相等的 done 记录时，下一次运行以 `publish-interrupted` 停止。
 - 提交前回滚从 `inbox-old-<stage-id>` 恢复上一份收件箱；无法证明恢复成功时保留 pending 记录，运行报告 `restore-unconfirmed`。
 - 越过提交点之后只有清理可能失败；它报告为 `PUBLISH-WARN:cleanup-unconfirmed`、退出 `10`，绝不记为发布失败。
-
-## 9. 另一条 POSIX 传输通道
-
-`platform/ansible/plugins/action/publish.py` 把同一套协议实现为 Ansible action，供从 playbook 发布 Linux 布局的运行者使用。它接受 `bundle`、`platform`、`package_root`、`stage_dir` 与 `stage_prefix` 作为任务参数，并要求控制器环境中有 `PD_ROOT`。
-
-该 action 用 `flock` 锁 `state/operation.lock`，即 Linux 包的锁。Android 包用自身所有权记录锁 `state/operation.lock.d`，同一路径上的 `flock` 并不排斥它；因此该 action 对 `platform=android` 直接拒绝，并提示改用 `platform/posix/publish-android.sh`，而不是去获取一个 agent 根本不认的锁。

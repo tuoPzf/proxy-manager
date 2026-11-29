@@ -22,7 +22,7 @@ core/check-pools.sh        针对已生效配置的健康探测
 core/validate.sh           devices/rules/snapshot 的 schema 校验器
 core/*.jq                  校验、规范 JSON、评分与配置构建
 schema/                    devices、rules 与 snapshot 的 JSON Schema
-platform/linux/            guard、健康与 reload 钩子及 unit 模板
+platform/linux/            guard、健康与 reload 钩子、三个 unit 模板与 Xray geo drop-in 模板
 config/package.conf.example      操作者配置模板
 config/package.conf.schema.json  lib/paths.sh 强制的键集合
 docs/                      本文件、INSTALL.md 与 UPGRADE.md
@@ -43,6 +43,8 @@ docs/                      本文件、INSTALL.md 与 UPGRADE.md
 | `INBOX_DIR` | 路径 | 控制端发布用的输入目录（收件箱 inbox） |
 | `LOG_DIR` | 路径 | guard 日志目录 |
 | `XRAY_CONFIG` | 路径 | 本包接管的 Xray 配置文件 |
+| `XRAY_ASSET_DIR` | 路径 | `geoip.dat`/`geosite.dat` 所在目录；安装器把包内副本发布到这里 |
+| `XRAY_ASSET_DROPIN` | 路径 | Xray unit 的 systemd drop-in，导出 `XRAY_LOCATION_ASSET=<XRAY_ASSET_DIR>` |
 | `XRAY_BIN`、`JQ_BIN`、`CURL_BIN`、`SS_BIN`、`TIMEOUT_BIN`、`FLOCK_BIN`、`SYSTEMCTL_BIN` | 可执行文件 | 工具的绝对路径 |
 | `SYSTEMD_UNIT_DIR`、`LOGROTATE_DIR` | 路径 | 渲染目标目录 |
 | `XRAY_UNIT` | unit | 已存在的 Xray unit；本包从不创建或启用它 |
@@ -67,6 +69,15 @@ docs/                      本文件、INSTALL.md 与 UPGRADE.md
 - `UNIT_PREFIX.timer` — 每分钟检查 `INBOX_DIR/.ready`
 
 `platform/linux/logrotate.conf.in` 渲染为 `LOGROTATE_DIR/UNIT_PREFIX`。
+
+`platform/linux/units/xray-asset-dropin.conf.in` 渲染为 `XRAY_ASSET_DROPIN`（默认 `/etc/systemd/system/xray.service.d/10-proxy-manager-assets.conf`），内容是：
+
+```
+[Service]
+Environment="XRAY_LOCATION_ASSET=/usr/local/share/xray"
+```
+
+它是本包唯一告诉 Xray 去哪里找 geo 数据的地方，因此 `xray.service` 本身不用改；已存在且内容不同时安装器拒绝，`--update-units` 覆盖，卸载只在字节仍匹配安装记录时删除该文件。四个包的二进制与版本、许可证见包根 `THIRD-PARTY-LICENSES.md`（Xray-core MPL-2.0、jq MIT、curl MIT、WinSW MIT）；归档约 41 MB，装完约 126 MB（两个架构的二进制与 geo 各一份）。
 
 源码模板不含绝对部署路径；渲染出的 unit 是派生产物，记录在 `state/installed.manifest` 中，替换它必须走 `bin/install.sh --update-units`。因此修改 `GUARD_TICK` 需要重新渲染：guard unit 把 tick 显式传参，`guard.sh` 在 unit 中的值与配置中的值不一致时拒绝运行。
 

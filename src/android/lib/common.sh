@@ -323,6 +323,8 @@ xray_conflicts_clear() (
 )
 
 xray_start() {
+    # paths.sh already exports XRAY_LOCATION_ASSET; set it once more here so a
+    # caller that pruned its environment still points Xray at the geo assets.
     XRAY_LOCATION_ASSET=$XRAY_ASSET_DIR; export XRAY_LOCATION_ASSET
     "$BUSYBOX_BIN" setsid "$XRAY_BIN" run -config "$CONFIG" </dev/null >>"$GUARD_LOG" 2>&1 8>&- &
     pid=$!

@@ -1,11 +1,18 @@
 # install.ps1 - install this bundle for one Windows device.
 #
-#   install.ps1 -Config FILE [-Device ID] [-Source DIR] [-NoServices]
+#   install.ps1 -Config FILE [-Device ID] [-Source DIR] [-BinarySource DIR]
+#               [-ReplaceBinaries] [-NoServices]
 #
 # Elevated Windows PowerShell 5.1. Installation is inert: it verifies the bundle,
-# publishes the payload, writes the device record, renders the two WinSW service
-# definitions and registers the services. It never starts them and never writes a
-# live Xray configuration.
+# publishes the payload, installs the bundled binaries, writes the device record,
+# renders the two WinSW service definitions and registers the services. It never
+# starts them and never writes a live Xray configuration.
+#
+# Binaries ship inside the bundle under vendor\windows\ (xray.exe, jq.exe,
+# winsw.exe, geoip.dat, geosite.dat); install copies them to binaries.* and to a
+# resource directory beside paths.config. -BinarySource DIR overrides the source
+# directory and remains available for an operator-supplied build. An existing
+# destination with different bytes is refused unless -ReplaceBinaries is given.
 #
 # Every path, service name and limit comes from config/package.config.json; the
 # install root is derived from CommonApplicationData unless the configuration
@@ -18,6 +25,7 @@ param(
     [string]$Device = '',
     [string]$Source = '',
     [string]$BinarySource = '',
+    [switch]$ReplaceBinaries,
     [switch]$NoServices
 )
 $ErrorActionPreference = 'Stop'
@@ -99,13 +107,13 @@ function Write-InstalledManifest([hashtable]$Record, [string]$Version) {
 }
 
 function Install-ServiceWrapper([string]$ServiceName, [string]$Description, [string]$Executable,
-    [string]$ArgumentText, [hashtable]$Record) {
+    [string]$ArgumentText, [hashtable]$Record, [string]$XrayAsset = '') {
     $wrapper = Join-Path $P.Bin ($ServiceName + '.exe')
     if (-not (Test-Path -LiteralPath $wrapper)) {
         [IO.File]::Copy($P.WinSw, $wrapper)
         Set-ProtectedFile -Path $wrapper -Acl $P.Acl
     }
-    $xml = Get-ServiceDefinitionXml -Package $P -ServiceName $ServiceName -Description $Description -Executable $Executable -ArgumentText $ArgumentText
+    $xml = Get-ServiceDefinitionXml -Package $P -ServiceName $ServiceName -Description $Description -Executable $Executable -ArgumentText $ArgumentText -XrayAsset $XrayAsset
     $xmlPath = Join-Path $P.Bin ($ServiceName + '.xml')
     Write-AtomicFile -Path $xmlPath -Text $xml
     Set-ProtectedFile -Path $xmlPath -Acl $P.Acl
@@ -134,25 +142,68 @@ $manifest = Read-BundleManifest -Root $sourceRoot
 Assert-Bundle -Root $sourceRoot -Manifest $manifest
 Assert-JqManifest -Root $sourceRoot
 
-# Binaries are operator-supplied and never shipped in the manifest. Each one must
-# end up at exactly its configured path (binaries.*); install copies it there from
-# -BinarySource\<file name> or from the bundle's own bin\ directory when the
-# destination does not exist yet. A destination that already exists is used as is.
-function Resolve-Binary([string]$Key, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination -PathType Leaf) { return $null }
-    $name = Split-Path $Destination -Leaf
+# Binaries ship in vendor\windows\ and are copied to the configured paths below
+# (binaries.*). -BinarySource DIR still overrides the source; a file of the same
+# name there wins over the bundle copy. An existing destination with different
+# bytes is refused unless -ReplaceBinaries is passed. Geo data goes to the
+# resource directory beside paths.config (its parent directory).
+$vendorRoot = Join-Path $sourceRoot 'vendor\windows'
+function Find-BinarySource([string]$FileName) {
     $candidates = @()
-    if ($BinarySource) { $candidates += (Join-Path $BinarySource $name) }
-    $candidates += (Join-Path (Join-Path $sourceRoot 'bin') $name)
+    if ($BinarySource) { $candidates += (Join-Path $BinarySource $FileName) }
+    $candidates += (Join-Path $vendorRoot $FileName)
+    $candidates += (Join-Path (Join-Path $sourceRoot 'bin') $FileName)
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
-    throw ('install: required binary missing: ' + $Destination + ' (place it there or pass -BinarySource DIR holding ' + $name + '; see docs/INSTALL.md)')
+    return $null
 }
-$binarySources = @{}
-foreach ($key in @('xray', 'jq', 'curl', 'winsw')) {
-    $destination = [string]$P.Values['binaries.' + $key]
-    $binarySources[$key] = @{ Destination = $destination; Source = (Resolve-Binary -Key $key -Destination $destination) }
+$assetDir = $P.XrayAsset
+$binaryPlan = New-Object System.Collections.ArrayList
+foreach ($spec in @(
+        @{ Key = 'xray'; FileName = 'xray.exe' },
+        @{ Key = 'jq'; FileName = 'jq.exe' },
+        @{ Key = 'winsw'; FileName = 'winsw.exe' },
+        @{ Key = 'curl'; FileName = 'curl.exe' })) {
+    $destination = [string]$P.Values['binaries.' + $spec.Key]
+    $source = Find-BinarySource $spec.FileName
+    if (-not $source -and $spec.Key -eq 'curl') {
+        # curl.exe is not vendored; fall back to the System32 copy on Windows 10+.
+        $systemCurl = Join-Path $env:SystemRoot 'System32\curl.exe'
+        if (Test-Path -LiteralPath $systemCurl -PathType Leaf) { $source = $systemCurl }
+    }
+    if (Test-Path -LiteralPath $destination -PathType Leaf) {
+        if ($source -and (Get-FileSha256 -Path $destination) -ne (Get-FileSha256 -Path $source)) {
+            if (-not $ReplaceBinaries) {
+                throw ('install: ' + $spec.Key + ' differs at ' + $destination + '; pass -ReplaceBinaries to overwrite')
+            }
+            $null = $binaryPlan.Add(@{ Destination = $destination; Source = $source; Copy = $true })
+        } else {
+            $null = $binaryPlan.Add(@{ Destination = $destination; Source = $source; Copy = $false })
+        }
+        continue
+    }
+    if (-not $source) {
+        throw ('install: required binary missing: ' + $destination + ' (bundle has no vendor\windows\' + $spec.FileName + '; pass -BinarySource DIR)')
+    }
+    $null = $binaryPlan.Add(@{ Destination = $destination; Source = $source; Copy = $true })
+}
+foreach ($geo in @('geoip.dat', 'geosite.dat')) {
+    $source = Find-BinarySource $geo
+    if (-not $source) { continue }
+    $destination = Join-Path $assetDir $geo
+    if (Test-Path -LiteralPath $destination -PathType Leaf) {
+        if ((Get-FileSha256 -Path $destination) -ne (Get-FileSha256 -Path $source)) {
+            if (-not $ReplaceBinaries) {
+                throw ('install: ' + $geo + ' differs at ' + $destination + '; pass -ReplaceBinaries to overwrite')
+            }
+            $null = $binaryPlan.Add(@{ Destination = $destination; Source = $source; Copy = $true })
+        } else {
+            $null = $binaryPlan.Add(@{ Destination = $destination; Source = $source; Copy = $false })
+        }
+        continue
+    }
+    $null = $binaryPlan.Add(@{ Destination = $destination; Source = $source; Copy = $true })
 }
 foreach ($path in @($P.PowerShell, $P.Sc)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw ('install: required system tool missing: ' + $path) }
@@ -236,26 +287,29 @@ try {
     }
 
     # --- binaries -----------------------------------------------------------
-    foreach ($key in @('xray', 'jq', 'curl', 'winsw')) {
-        $entry = $binarySources[$key]
-        $destination = [string]$entry.Destination
-        $parent = Split-Path $destination -Parent
-        New-TreeDirectory -Path $parent
-        if ($entry.Source) {
-            [IO.File]::Copy([string]$entry.Source, $destination)
+    # Copy (or, when identical, keep) every planned binary and geo asset. A file
+    # under the install root that this installer writes becomes a managed file in
+    # the installed manifest; anything outside the root belongs to the operator
+    # and is never recorded, so uninstall cannot delete it.
+    foreach ($item in $binaryPlan) {
+        $destination = [string]$item.Destination
+        if ($item.Copy) {
+            $parent = Split-Path $destination -Parent
+            New-TreeDirectory -Path $parent
+            [IO.File]::Copy([string]$item.Source, $destination, $true)
             Set-ProtectedFile -Path $destination -Acl $P.Acl
-            # Only a copy this installer made is a managed file. A binary that was
-            # already in place belongs to the operator and is never recorded, so
-            # uninstall cannot delete it.
-            if ($destination.StartsWith($P.Root + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                $published[$destination.Substring($P.Root.Length + 1).Replace('\', '/')] = Get-FileSha256 -Path $destination
+            if ((Get-FileSha256 -Path $destination) -ne (Get-FileSha256 -Path ([string]$item.Source))) {
+                throw ('install: published binary does not match: ' + $destination)
             }
+        }
+        if ($destination.StartsWith($P.Root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $published[$destination.Substring($P.Root.Length + 1).Replace('\', '/')] = Get-FileSha256 -Path $destination
         }
     }
 
     # --- service definitions ------------------------------------------------
     Install-ServiceWrapper -ServiceName $P.SupervisorService -Description $P.SupervisorDescription -Executable $P.PowerShell -ArgumentText (Get-SupervisorArgumentText $P) -Record $published
-    Install-ServiceWrapper -ServiceName $P.XrayService -Description $P.XrayDescription -Executable $P.Xray -ArgumentText (ConvertTo-ProxyArgv @('run', '-config', $P.Config)) -Record $published
+    Install-ServiceWrapper -ServiceName $P.XrayService -Description $P.XrayDescription -Executable $P.Xray -ArgumentText (ConvertTo-ProxyArgv @('run', '-config', $P.Config)) -Record $published -XrayAsset $P.XrayAsset
 
     Write-InstalledManifest -Record $published -Version $manifest.Version
 

@@ -3,6 +3,14 @@
 # Each artifact is self-contained: distributor bundles the engine core it
 # executes; Linux/Android already ship core+schema; Windows ships lib/jq.
 #
+# The three device packages also carry the pre-built binaries and geo data under
+# vendor/ (Xray-core, jq, curl, WinSW). They are shipped verbatim so a device
+# install needs no network and no operator-supplied -BinarySource. Size on disk
+# grows by roughly the vendored bytes: linux ~126 MB (both arches), android
+# ~66 MB, windows ~81 MB before compression; the gzip/zip archives land at about
+# 41 MB, 21 MB and 29 MB. Every package carries THIRD-PARTY-LICENSES.md in its
+# root.
+#
 # The build sanitises the staged trees (no __pycache__, *.pyc, *.bak,
 # .DS_Store, empty directories, no runtime state/logs), regenerates the
 # per-package manifests, then verifies the produced archives by extracting
@@ -57,20 +65,53 @@ prune_tree "$d"
 # ---------- linux ----------
 l=$build/proxy-agent-linux-$version
 copy_tree "$src/linux" "$l"
+# vendor/linux/{amd64,arm64}/ is kept byte-for-byte; bin/install.sh picks the
+# directory that matches uname -m.
+copy_tree "$here/vendor/linux" "$l/vendor/linux"
 printf '%s\n' "$version" > "$l/VERSION"
 prune_tree "$l"
 
 # ---------- android ----------
 a=$build/proxy-agent-android-$version
 copy_tree "$src/android" "$a"
+copy_tree "$here/vendor/android/arm64" "$a/vendor/android/arm64"
 printf '%s\n' "$version" > "$a/VERSION"
 prune_tree "$a"
 
 # ---------- windows ----------
 w=$build/proxy-agent-windows-$version
 copy_tree "$src/windows" "$w"
+copy_tree "$here/vendor/windows" "$w/vendor/windows"
 printf '%s\n' "$version" > "$w/VERSION"
 prune_tree "$w"
+
+# ---------- third-party notices ----------
+# Names, versions and licenses only; no license text is copied. Identical in
+# every package so the notice travels with whichever artifact is shipped.
+licenses=$(mktemp) || { echo 'build: cannot stage licenses' >&2; exit 1; }
+cat > "$licenses" <<'EOF'
+# Third-party licenses
+
+This bundle redistributes the third-party programs listed below. Only the
+component name, the version shipped under vendor/, its license and the upstream
+project are recorded here; the full license texts are not reproduced. Obtain the
+complete texts from the upstream projects.
+
+| Component  | Version | License                | Upstream |
+|------------|---------|------------------------|----------|
+| Xray-core  | 26.3.27 | MPL-2.0                | https://github.com/XTLS/Xray-core |
+| jq         | 1.7     | MIT                    | https://github.com/jqlang/jq |
+| curl       | 8.5.0   | MIT (curl license)     | https://curl.se/ |
+| WinSW      | 2.12.0  | MIT                    | https://github.com/winsw/winsw |
+
+The geoip.dat and geosite.dat data files are redistributed with Xray-core for use
+as its geo assets; see the Xray-core project above for their upstream source.
+EOF
+for pkg in "$d" "$l" "$a" "$w"; do
+    cp -p "$licenses" "$pkg/THIRD-PARTY-LICENSES.md"
+    chmod 0644 "$pkg/THIRD-PARTY-LICENSES.md"
+done
+rm -f -- "$licenses"
 
 # Regenerate manifests so the injected engine and version bumps are covered.
 # Nested manifests (e.g. lib/jq/MANIFEST.sha256) are skipped here and are
@@ -270,4 +311,12 @@ rm -rf "$verify"
 
 (cd "$out" && sha256sum *.tar.gz *.zip > SHA256SUMS)
 (cd "$out" && sha256sum -c SHA256SUMS)
+# Print each artifact's size so the vendored-binary cost is visible per build.
+printf 'proxy-package: artifact sizes\n'
+for artifact in "$out"/proxy-distributor-*.tar.gz "$out"/proxy-agent-linux-*.tar.gz \
+    "$out"/proxy-agent-android-*.tar.gz "$out"/proxy-agent-windows-*.zip; do
+    bytes=$(wc -c < "$artifact")
+    printf '  %-44s %8s KiB (%s bytes)\n' "$(basename "$artifact")" \
+        "$((bytes / 1024))" "$bytes"
+done
 ls -l "$out"

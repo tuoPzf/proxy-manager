@@ -23,7 +23,7 @@ lib/jq/*.jq                          校验、规范 JSON、评分、配置构�
 lib/jq/schema/*.json                 devices、rules 与 snapshot 的 JSON Schema
 lib/jq/MANIFEST.sha256               lib/jq 每个资产的 sha256（安装时校验）
 platform/windows/reload.ps1          重启 Xray 并证明健康监听属于它
-platform/windows/service.xml.tmpl    带显式占位符的 WinSW 定义模板
+platform/windows/service.xml.tmpl    带显式占位符的 WinSW 定义模板（含可选 XRAY_LOCATION_ASSET 环境项）
 config/package.config.example.json   操作者配置模板
 config/package.config.schema.json    lib/paths.ps1 接受的键树
 docs/                                本文件、INSTALL.md 与 UPGRADE.md
@@ -51,7 +51,7 @@ docs/                                本文件、INSTALL.md 与 UPGRADE.md
 | `paths.bin` | 路径 | WinSW 包装器及其 XML |
 | `paths.lib` | 路径 | `lib/*.ps1` 与 `lib/jq` |
 | `paths.platform` | 路径 | `reload.ps1` 与 `service.xml.tmpl` |
-| `binaries.xray`、`binaries.jq`、`binaries.curl`、`binaries.winsw` | 路径 | 操作者提供的可执行文件，安装时复制到位 |
+| `binaries.xray`、`binaries.jq`、`binaries.curl`、`binaries.winsw` | 路径 | 缺省从包内 `vendor\windows\` 复制到位的可执行文件；`-BinarySource` 可覆盖来源 |
 | `binaries.powershell`、`binaries.sc` | 路径 | 系统工具；缺省位于 `SystemRoot` 下 |
 | `services.supervisor.name` | 名称 | supervisor 服务 id |
 | `services.supervisor.description` | 文本 | supervisor 服务描述 |
@@ -93,14 +93,16 @@ docs/                                本文件、INSTALL.md 与 UPGRADE.md
 
 `config/package.config.schema.json` 既是接受的键树也是校验器：`lib/paths.ps1` 解释它（类型、模式、范围、枚举、数组元素），schema 未声明的键一律拒绝。`config/package.config.example.json` 提供回退值；交付测试会比较它的键集合与 schema，两者无法在无人察觉时脱节。`install_root` 是示例唯一省略的键：它在代码中派生，这也是针对字面部署路径的 grep 能保持干净的原因。
 
+二进制随包交付：`vendor\windows\`（`xray.exe`、`jq.exe`、`winsw.exe`、`geoip.dat`、`geosite.dat`）由 `install.ps1` 复制到 `binaries.*` 与 `paths.config` 同目录，`-BinarySource DIR` 可改用自备构建。归档约 29 MB，装完约 81 MB；版本与许可证见包根 `THIRD-PARTY-LICENSES.md`（Xray-core MPL-2.0、jq MIT、curl MIT、WinSW MIT）。
+
 ## 服务
 
 由 `platform/windows/service.xml.tmpl` 渲染出两个 WinSW 服务：
 
 - `services.supervisor.name` — `powershell.exe -File <lib>\supervisor.ps1 -Device <id>`。轮询 inbox、执行 apply，并在每个间隔做一次健康/reload 检查。
-- `services.xray.name` — `xray.exe run -config <paths.config>`。开机时若它已停止且未被禁用，由 supervisor 启动。
+- `services.xray.name` — `xray.exe run -config <paths.config>`。开机时若它已停止且未被禁用，由 supervisor 启动。它的定义带 `<env name="XRAY_LOCATION_ASSET" value="<paths.config 的父目录>"/>`，WinSW 2.x 把该变量放进子进程环境，Xray 因此能从 geo 数据已复制到的目录加载 `geoip.dat`/`geosite.dat`。
 
-`service.xml.tmpl` 不含部署路径：`@SERVICE_ID@`、`@SERVICE_NAME@`、`@SERVICE_DESCRIPTION@`、`@EXECUTABLE@`、`@ARGUMENTS@`、`@WORKING_DIRECTORY@`、`@LOG_PATH@`、`@LOG_MODE@`、`@LOG_SIZE_KB@`、`@LOG_KEEP_FILES@` 与 `@STOP_TIMEOUT@` 全部取自配置。渲染后仍残留占位符属于安装错误。
+`service.xml.tmpl` 不含部署路径：`@SERVICE_ID@`、`@SERVICE_NAME@`、`@SERVICE_DESCRIPTION@`、`@EXECUTABLE@`、`@ARGUMENTS@`、`@WORKING_DIRECTORY@`、`@LOG_PATH@`、`@LOG_MODE@`、`@LOG_SIZE_KB@`、`@LOG_KEEP_FILES@` 与 `@STOP_TIMEOUT@` 全部取自配置；`@XRAY_ASSET@` 是可选的环境项值，渲染 Xray 服务时填入资产目录，渲染 supervisor 时整行删除。渲染后仍残留占位符属于安装错误。
 
 ## 运行职责
 

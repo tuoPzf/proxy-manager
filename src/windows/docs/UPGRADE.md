@@ -18,7 +18,7 @@ config/package.config.example.json  config/package.config.schema.json
 - `inbox\` — 已发布的 bundle 及其 `.ready` / `.attempted` 标记；
 - `logs\` — 服务日志；
 - `config\package.config.json` — 操作者配置；
-- `bin\` — `binaries.*` 指定的、由操作者提供的可执行文件。
+- `bin\` — `binaries.*` 指定的可执行文件（默认由安装器从包内 `vendor\windows\` 复制到位）。
 
 `bin\` 中另有两个派生产物由升级刷新，而不是随包交付：`<service>.exe`（`binaries.winsw` 的副本）与 `<service>.xml`（由 `service.xml.tmpl` 与已安装配置渲染）。服务正在运行的包装器会被跳过并留下提示，因其镜像正处于使用中；重启服务后生效。`binaries.*` 本身从不复制：需要更换 `xray.exe`、`jq.exe`、`curl.exe` 或 `winsw.exe` 时，按官方校验值核对后手动替换，再重启使用它们的服务。
 
@@ -74,6 +74,8 @@ upgrade: re-rendered service definition proxy-package.xml; restart the service t
 ```powershell
 Restart-Service -Name proxy-package
 ```
+
+Xray 定义里的 `<env name="XRAY_LOCATION_ASSET" value="…"/>` 同样由这次重渲染刷新：`paths.config` 换到别的目录后，`upgrade.ps1` 会按已安装配置重新计算资产目录并写入新值。
 
 若重新渲染失败，升级会报告，并把决定留给操作者：对同版本的树执行 `install.ps1 -Config C:\proxy-config\package.config.json -NoServices` 可以在不动服务的情况下重新渲染。
 

@@ -47,18 +47,12 @@
   },
   "transport": {
     "methods": [
-      "ansible"
+      "ssh"
     ],
-    "ansible": {
-      "inventory": "/etc/ansible/hosts",
-      "known_hosts": "/etc/ansible/known_hosts",
-      "local_hosts": [
-        "local",
-        "localhost"
-      ],
-      "default_port": "22",
-      "default_user": "root",
-      "default_key": "~/.ssh/id_ed25519"
+    "ssh": {
+      "known_hosts": "/etc/proxy-distributor/known_hosts",
+      "connect_timeout": 15,
+      "strict_host_key": "accept-new"
     }
   },
   "platform": {

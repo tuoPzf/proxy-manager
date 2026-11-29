@@ -23,6 +23,7 @@ proxy-manager 把「订阅聚合 → 测速排名 → 快照构建 → 多端分
 - **本机测量**：设备在自己的网络完成延迟、下载与可靠性采样，按统一公式形成排名。
 - **快照分发**：控制端构建 `snapshot` 并连同设备清单与规则一起下发，`.ready` 最后原子落地。
 - **三平台设备端**：Linux、Android（Magisk/root）、Windows（PowerShell 5.1）各自完成构建、校验与健康检查。
+- **开箱即用**：Xray、jq、curl、WinSW 等运行时二进制随包提供，安装器默认落位并校验版本。
 - **配置驱动**：安装前缀、端口、服务名、调度周期、设备身份均来自配置，缺必填项时 fail-closed。
 - **事务化生命周期**：安装、升级、卸载以 `MANIFEST` 为准；升级带前后清单与回滚，卸载只删除仍匹配的文件。
 - **可观测**：每轮生成 journal 与每设备回执；阶段、错误码与结果可追溯。
@@ -100,6 +101,13 @@ sudo ./bin/proxy-distributor --config /etc/proxy-manager/config.json --apply
 sudo systemctl enable --now proxy-distributor.timer
 ```
 
+## Prerequisites
+
+- 控制端：Linux、`python3`、`ssh`/`scp`、`jq`；不需要 Ansible。
+- Linux 设备端：`systemd`、`root`、`sshd`；xray/jq/curl 与 geo 数据随包。
+- Android 设备端：`root` + `Magisk`（提供 busybox）、`sshd`（用于控制端连接）；xray/jq/geo 随包。
+- Windows 设备端：Windows 10/11、PowerShell 5.1、管理员权限、OpenSSH Server；xray/jq/WinSW 与 geo 随包。
+
 ## Configuration
 
 控制端使用 JSON 配置，设备端使用 `KEY=VALUE` 配置文件（Windows 使用 JSON）。所有键都有示例与 schema：
@@ -134,7 +142,7 @@ sudo systemctl enable --now proxy-distributor.timer
 
 ## Build from source
 
-要求：`sh`、`python3`、`jq`、`zip`、`sha256sum`。
+要求：`sh`、`python3`、`jq`、`zip`、`sha256sum`。仓库内 `vendor/` 已包含各平台运行时二进制；替换二进制后需重新构建。
 
 ```shell
 git clone https://github.com/tuoPzf/proxy-manager.git

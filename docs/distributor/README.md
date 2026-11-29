@@ -2,7 +2,7 @@
 
 快照分发服务：拉取私有订阅集合，在本机测量候选节点，构建一份不可变快照 bundle，发布给每个已启用的设备，并记录逐设备回执（receipt）。
 
-包是自包含的。所有与主机相关的值（路径、端口、unit 名、调度、inventory、平台根目录、订阅出口）都在一个 JSON 配置文件里；固定的协议词表在 `lib/contract.py`，安装时生成进 shell 与 PowerShell 发布器。
+包是自包含的。所有与主机相关的值（路径、端口、unit 名、调度、SSH 连接默认值、平台根目录、订阅出口）都在一个 JSON 配置文件里；固定的协议词表在 `lib/contract.py`，安装时生成进 shell 与 PowerShell 发布器。
 
 ## 目录
 
@@ -21,7 +21,7 @@ lib/
   journal.py           原子 journal 文档
   sources.py           订阅拉取阶段
   snapshot.py          bundle 构建阶段
-  publish.py           分发阶段与 Windows 启动器
+  publish.py           分发阶段与 Windows 启动器（scp + ssh）
   receipt.py           逐设备回执
   state.py             运行目录、版本计数器、安装记录
   generate.py          由 contract.py 生成 lib/generated
@@ -33,7 +33,6 @@ platform/
   posix/publish-android.sh   Android 发布器（探测包锁）
   posix/lockutil.sh          给早于 lib/lock.sh 的 Android 包使用的锁辅助
   windows/publish_windows.ps1 Windows 发布器
-  ansible/plugins/action/publish.py  另一条 POSIX 传输通道（Linux 布局）
 config/
   config.example.json        完整示例，缺省值的唯一来源
   config.schema.json         lib/config.py 强制的 draft-07 子集

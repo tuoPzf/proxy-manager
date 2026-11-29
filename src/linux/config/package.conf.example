@@ -28,6 +28,17 @@ LOG_DIR=/var/log/proxy-package
 # The live Xray configuration this package owns and replaces transactionally.
 XRAY_CONFIG=/usr/local/etc/xray/config.json
 
+# Directory holding Xray's geo assets (geoip.dat, geosite.dat). With
+# --with-binaries (the default) bin/install.sh publishes them here and renders
+# XRAY_ASSET_DROPIN below so the running Xray unit finds them.
+XRAY_ASSET_DIR=/usr/local/share/xray
+
+# systemd drop-in for the Xray unit that exports XRAY_LOCATION_ASSET. Written
+# after the package's own units are rendered; an existing file with different
+# content is refused unless bin/install.sh --update-units is given. Uninstall
+# removes only the drop-in recorded in state/installed.manifest.
+XRAY_ASSET_DROPIN=/etc/systemd/system/xray.service.d/10-proxy-manager-assets.conf
+
 # Executables. Absolute paths only; nothing is resolved through PATH.
 XRAY_BIN=/usr/local/bin/xray
 JQ_BIN=/usr/bin/jq

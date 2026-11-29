@@ -48,12 +48,9 @@ def _ps(value):
 def shell_view(config):
     lines = [HEADER]
     pairs = [
-        ('PD_ANSIBLE_INVENTORY', config.get('transport.ansible.inventory')),
-        ('PD_ANSIBLE_KNOWN_HOSTS', config.get('transport.ansible.known_hosts')),
-        ('PD_ANSIBLE_LOCAL_HOSTS', ' '.join(config.get('transport.ansible.local_hosts') or [])),
-        ('PD_ANSIBLE_DEFAULT_PORT', config.get('transport.ansible.default_port')),
-        ('PD_ANSIBLE_DEFAULT_USER', config.get('transport.ansible.default_user')),
-        ('PD_ANSIBLE_DEFAULT_KEY', config.get('transport.ansible.default_key')),
+        ('PD_SSH_KNOWN_HOSTS', config.get('transport.ssh.known_hosts')),
+        ('PD_SSH_CONNECT_TIMEOUT', config.get('transport.ssh.connect_timeout')),
+        ('PD_SSH_STRICT_HOST_KEY', config.get('transport.ssh.strict_host_key')),
         ('PD_LINUX_ROOT', config.get('platform.linux.package_root')),
         ('PD_LINUX_STAGE_DIR', config.get('platform.linux.stage_dir')),
         ('PD_LINUX_STAGE_PREFIX', config.get('platform.linux.stage_prefix')),

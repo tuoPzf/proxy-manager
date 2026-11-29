@@ -313,6 +313,9 @@ function Get-Package {
         Lib               = [string]$values['paths.lib']
         Platform          = [string]$values['paths.platform']
         Config            = [string]$values['paths.config']
+        # Geo data (geoip.dat, geosite.dat) is copied beside the live config, so
+        # Xray is pointed at that same directory through XRAY_LOCATION_ASSET.
+        XrayAsset         = Split-Path -Parent ([string]$values['paths.config'])
         InstalledConfig   = [string]$values['paths.package_config']
         Applied           = Join-Path $state 'applied.json'
         Pending           = Join-Path $state 'pending.json'
@@ -506,9 +509,9 @@ function Assert-PackageDevice {
 
 # --- bundle manifest ---------------------------------------------------------
 # MANIFEST.json is the bundle's own inventory: version, every payload file with
-# its sha256, and the operator-supplied binaries that are never shipped. install
-# and upgrade both verify it before the first write, so a partially copied or
-# edited bundle is refused instead of published.
+# its sha256, and the binary roster (the vendored binaries are shipped payload
+# files too). install and upgrade both verify it before the first write, so a
+# partially copied or edited bundle is refused instead of published.
 
 function Read-BundleManifest {
     param([Parameter(Mandatory = $true)][string]$Root)
@@ -541,8 +544,8 @@ function Assert-Bundle {
     }
     if ((Get-PackageVersion -PackageRoot $Root) -ne $Manifest.Version) { throw 'manifest: VERSION and MANIFEST.json disagree' }
     # Refuse payload files the manifest does not name. MANIFEST.json itself, an
-    # operator configuration and an operator-supplied bin\ directory are the only
-    # accepted exceptions.
+    # operator configuration and an optional bin\ directory are the only accepted
+    # exceptions.
     $listed = @{}
     foreach ($relative in $Manifest.Files.Keys) { $listed[$relative] = $true }
     $listed['MANIFEST.json'] = $true
@@ -576,7 +579,8 @@ function Get-ServiceDefinitionXml {
         [Parameter(Mandatory = $true)][string]$ServiceName,
         [string]$Description = '',
         [Parameter(Mandatory = $true)][string]$Executable,
-        [string]$ArgumentText = ''
+        [string]$ArgumentText = '',
+        [string]$XrayAsset = ''
     )
     if (-not (Test-Path -LiteralPath $Package.Template -PathType Leaf)) { throw ('service-template: missing ' + $Package.Template) }
     $text = [IO.File]::ReadAllText($Package.Template, [Text.Encoding]::UTF8)
@@ -592,6 +596,14 @@ function Get-ServiceDefinitionXml {
         LOG_SIZE_KB         = [string]$Package.ServiceLogSizeKb
         LOG_KEEP_FILES      = [string]$Package.ServiceLogKeep
         STOP_TIMEOUT        = $Package.ServiceStopTimeout
+    }
+    # The XRAY_LOCATION_ASSET <env> line is optional: it is dropped whole (never
+    # rendered empty) when the caller has no asset directory, and its value is
+    # escaped like every other attribute.
+    if ([string]::IsNullOrEmpty($XrayAsset)) {
+        $text = [regex]::Replace($text, '[ \t]*<env name="XRAY_LOCATION_ASSET" value="@XRAY_ASSET@"/>[ \t]*\r?\n', '')
+    } else {
+        $values['XRAY_ASSET'] = $XrayAsset
     }
     foreach ($name in $values.Keys) {
         $text = $text.Replace('@' + $name + '@', [Security.SecurityElement]::Escape([string]$values[$name]))

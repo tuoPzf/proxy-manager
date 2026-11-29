@@ -2,12 +2,14 @@
 # Install the Android package into the prefix named by its own configuration.
 #
 #   install.sh --config FILE [--device ID] [--skeleton]
+#              [--with-binaries|--without-binaries] [--replace-binaries]
 #
 # The configuration declares every path, port, mark and limit the package uses;
 # nothing is compiled in. Installation is inert: it verifies the bundle,
-# publishes the code, writes the device id and renders the service.d hook. It
-# never starts the guard or Xray; docs/INSTALL.md lists the two commands that
-# follow.
+# publishes the code, installs the bundled xray/jq/geo from vendor/android/arm64/
+# unless --without-binaries is given, writes the device id and renders the
+# service.d hook. It never starts the guard or Xray; docs/INSTALL.md lists the
+# two commands that follow.
 #
 # Exit codes: 0 installed (or already identical), 1 refused, nothing changed.
 set -eu
@@ -18,10 +20,13 @@ PKG_ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd) || exit 1
 . "$PKG_ROOT/lib/lock.sh"
 . "$PKG_ROOT/lib/json.sh"
 
-usage() { printf '%s\n' 'usage: install.sh --config FILE [--device ID] [--skeleton]' >&2; exit 2; }
+usage() { printf '%s\n' 'usage: install.sh --config FILE [--device ID] [--skeleton] [--with-binaries|--without-binaries] [--replace-binaries]' >&2; exit 2; }
 conf_source=
 device_arg=
 skeleton=no
+with_binaries=yes
+replace_binaries=no
+binaries_set=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --config)
@@ -33,9 +38,20 @@ while [ "$#" -gt 0 ]; do
         --skeleton)
             [ "$skeleton" = no ] || usage
             skeleton=yes; shift ;;
+        --with-binaries)
+            [ -z "$binaries_set" ] || usage
+            with_binaries=yes; binaries_set=yes; shift ;;
+        --without-binaries)
+            [ -z "$binaries_set" ] || usage
+            with_binaries=no; binaries_set=yes; shift ;;
+        --replace-binaries)
+            [ "$replace_binaries" = no ] || usage
+            replace_binaries=yes; shift ;;
         *) usage ;;
     esac
 done
+[ "$replace_binaries" = no ] || [ "$with_binaries" = yes ] ||
+    die '--replace-binaries only applies with bundled binaries (not --without-binaries)'
 require_root
 [ -z "$device_arg" ] || valid_device "$device_arg" || die "invalid device id: $device_arg"
 
@@ -59,11 +75,32 @@ manifest_verify "$PKG_ROOT" "$PKG_ROOT/MANIFEST.sha256"
 manifest_extra_check "$PKG_ROOT" "$PKG_ROOT/MANIFEST.sha256"
 schema=$PKG_ROOT/config/android.conf.schema.json
 regular "$schema" || die 'missing config/android.conf.schema.json'
+# The bundled binaries live in one fixed directory. The schema cross-check below
+# may need the package's own jq when JQ_BIN is one this install will publish.
+vendor_dir=$PKG_ROOT/vendor/android/arm64
+if [ "$with_binaries" = yes ]; then
+    [ -d "$vendor_dir" ] && [ ! -L "$vendor_dir" ] || die 'bundle has no vendor/android/arm64 directory'
+fi
 key_tmp=$(bb mktemp) || die 'cannot stage key list'
 schema_tmp=$(bb mktemp) || { bb rm -f -- "$key_tmp"; die 'cannot stage schema list'; }
-conf_keys | bb sort > "$key_tmp" || { bb rm -f -- "$key_tmp" "$schema_tmp"; die 'cannot write key list'; }
-json_required_keys "$schema" | bb sort > "$schema_tmp" ||
-    { bb rm -f -- "$key_tmp" "$schema_tmp"; die 'cannot read schema'; }
+schema_jq=
+saved_jq_bin=$JQ_BIN
+if [ "$with_binaries" = no ] && ! have_bin "$JQ_BIN"; then
+    bb rm -f -- "$key_tmp" "$schema_tmp"
+    die "required executable not found: JQ_BIN=$JQ_BIN (install jq or use --with-binaries)"
+fi
+if [ "$with_binaries" = yes ] && ! have_bin "$JQ_BIN"; then
+    schema_jq=$(bb mktemp) || { bb rm -f -- "$key_tmp" "$schema_tmp"; die 'cannot stage jq for the schema check'; }
+    if ! bb cp -- "$vendor_dir/jq" "$schema_jq" || ! bb chmod 0755 "$schema_jq"; then
+        bb rm -f -- "$key_tmp" "$schema_tmp" "$schema_jq"
+        die 'cannot stage bundled jq for the schema check'
+    fi
+    JQ_BIN=$schema_jq
+fi
+conf_keys | bb sort > "$key_tmp" || { bb rm -f -- "$key_tmp" "$schema_tmp" "$schema_jq"; die 'cannot write key list'; }
+json_required_keys "$schema" | bb sort > "$schema_tmp" || { bb rm -f -- "$key_tmp" "$schema_tmp" "$schema_jq"; die 'cannot read schema'; }
+JQ_BIN=$saved_jq_bin
+[ -z "$schema_jq" ] || bb rm -f -- "$schema_jq"
 if ! bb cmp -s "$key_tmp" "$schema_tmp"; then
     bb rm -f -- "$key_tmp" "$schema_tmp"
     die 'lib/paths.sh and config/android.conf.schema.json disagree on the key set'
@@ -71,10 +108,13 @@ fi
 bb rm -f -- "$key_tmp" "$schema_tmp"
 
 [ -d "$PKG_ROOT/platform/android" ] || die 'missing platform adapter: platform/android'
-for dep in BUSYBOX_BIN JQ_BIN XRAY_BIN; do
-    eval "dep_path=\$$dep"
-    have_bin "$dep_path" || die "required executable not found: $dep=$dep_path"
-done
+have_bin "$BUSYBOX_BIN" || die "required executable not found: BUSYBOX_BIN=$BUSYBOX_BIN"
+if [ "$with_binaries" = no ]; then
+    for dep in JQ_BIN XRAY_BIN; do
+        eval "dep_path=\$$dep"
+        have_bin "$dep_path" || die "required executable not found: $dep=$dep_path (or install with --with-binaries)"
+    done
+fi
 for tool in sh ss curl iptables ip6tables ip sysctl; do
     have_bin "$SYSTEM_BIN/$tool" || die "required system tool not found: $SYSTEM_BIN/$tool"
 done
@@ -193,12 +233,67 @@ while IFS= read -r line || [ -n "$line" ]; do
     mode=${line#* }
     mode=${mode%% *}
     rel=${line##* }
+    case $rel in vendor/*) continue ;; esac
     case $rel in */*) bb mkdir -p -- "$PREFIX/${rel%/*}" || die "cannot create $PREFIX/${rel%/*}" ;; esac
     publish_file "$PKG_ROOT/$rel" "$PREFIX/$rel" "$mode"
     manifest_write_entry "$published" "$PREFIX/$rel" || die "cannot record $PREFIX/$rel"
 done < "$PKG_ROOT/MANIFEST.sha256"
 publish_file "$PKG_ROOT/MANIFEST.sha256" "$PREFIX/MANIFEST.sha256" 644
 manifest_write_entry "$published" "$PREFIX/MANIFEST.sha256" || die 'cannot record MANIFEST.sha256'
+
+# --- bundled binaries -------------------------------------------------------
+# vendor/android/arm64/ travels inside the package. Publish xray, jq and the geo
+# assets to the configured paths. Identical bytes are accepted; different bytes
+# are refused unless the operator asks for it with --replace-binaries. Every
+# published path is recorded in installed.manifest.
+install_vendor_binary() { # SRC DST MODE
+    ivb_src=$1
+    ivb_dst=$2
+    ivb_mode=$3
+    regular "$ivb_src" || die "bundled binary missing: $ivb_src"
+    case $ivb_dst in /*) ;; *) die "binary destination is not absolute: $ivb_dst" ;; esac
+    ivb_dir=${ivb_dst%/*}
+    [ -n "$ivb_dir" ] || die "invalid binary destination: $ivb_dst"
+    if absent "$ivb_dir"; then
+        bb mkdir -p -m 0755 -- "$ivb_dir" || die "cannot create $ivb_dir"
+    fi
+    [ -d "$ivb_dir" ] && [ ! -L "$ivb_dir" ] || die "binary directory is not a plain directory: $ivb_dir"
+    if [ -e "$ivb_dst" ] || [ -L "$ivb_dst" ]; then
+        regular "$ivb_dst" || die "refusing to replace non-regular path: $ivb_dst"
+        if [ "$(sha256_of "$ivb_dst")" = "$(sha256_of "$ivb_src")" ]; then
+            [ "$(file_mode "$ivb_dst")" = "$ivb_mode" ] || bb chmod "$ivb_mode" -- "$ivb_dst" ||
+                die "cannot set mode on $ivb_dst"
+            manifest_write_entry "$published" "$ivb_dst" || die "cannot record $ivb_dst"
+            return 0
+        fi
+        [ "$replace_binaries" = yes ] ||
+            die "binary differs from the bundle: $ivb_dst (re-run with --replace-binaries)"
+    fi
+    stage=$(bb mktemp "$ivb_dir/.vendor.XXXXXXXX") || die "cannot stage $ivb_dst"
+    if ! bb cp -- "$ivb_src" "$stage" || ! bb chmod "$ivb_mode" "$stage" ||
+        ! bb chown 0:0 "$stage" || ! bb mv -fT -- "$stage" "$ivb_dst"; then
+        bb rm -f -- "$stage"; stage=
+        die "cannot install $ivb_dst"
+    fi
+    stage=
+    [ "$(sha256_of "$ivb_dst")" = "$(sha256_of "$ivb_src")" ] ||
+        die "installed binary does not match its source: $ivb_dst"
+    manifest_write_entry "$published" "$ivb_dst" || die "cannot record $ivb_dst"
+}
+
+if [ "$with_binaries" = yes ]; then
+    install_vendor_binary "$vendor_dir/xray" "$XRAY_BIN" 755
+    install_vendor_binary "$vendor_dir/jq" "$JQ_BIN" 755
+    install_vendor_binary "$vendor_dir/geoip.dat" "$XRAY_ASSET_DIR/geoip.dat" 644
+    install_vendor_binary "$vendor_dir/geosite.dat" "$XRAY_ASSET_DIR/geosite.dat" 644
+    have_bin "$XRAY_BIN" || die "installed xray is not executable: $XRAY_BIN"
+    have_bin "$JQ_BIN" || die "installed jq is not executable: $JQ_BIN"
+    if have_bin "$SYSTEM_BIN/file"; then
+        ivb_kind=$("$SYSTEM_BIN/file" -- "$XRAY_BIN" 2>/dev/null) || ivb_kind=
+        case $ivb_kind in *ELF*) ;; *) die "installed xray is not an ELF binary: $XRAY_BIN" ;; esac
+    fi
+    "$XRAY_BIN" version >/dev/null 2>&1 || die "installed xray failed its self-check: $XRAY_BIN version"
+fi
 
 # --- device id --------------------------------------------------------------
 if regular "$DEVICE_FILE"; then

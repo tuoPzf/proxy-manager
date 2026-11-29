@@ -248,6 +248,7 @@ render_check "$source/platform/$PLATFORM/units/guard.service.in" "$SYSTEMD_UNIT_
 render_check "$source/platform/$PLATFORM/units/apply.service.in" "$SYSTEMD_UNIT_DIR/$APPLY_UNIT"
 render_check "$source/platform/$PLATFORM/units/apply.timer.in" "$SYSTEMD_UNIT_DIR/$TIMER_UNIT"
 render_check "$source/platform/$PLATFORM/logrotate.conf.in" "$LOGROTATE_FILE"
+render_check "$source/platform/$PLATFORM/units/xray-asset-dropin.conf.in" "$XRAY_ASSET_DROPIN"
 
 printf 'upgrade: replaced %s files, version %s -> %s\n' \
     "$planned" "$(sed -n '1p' "$backup/tree/VERSION" 2>/dev/null || printf unknown)" \

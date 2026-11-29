@@ -4,7 +4,7 @@
 The configuration is one JSON document that holds every host-specific value:
 installation paths, the Python interpreter, unit names, schedule, controller
 files, engine assets, the private source directory, the subscription egress,
-the Ansible transport and the device package roots. Nothing of that lives in
+the SSH transport and the device package roots. Nothing of that lives in
 code.
 
 The document is validated against ``config/config.schema.json`` with the small

@@ -347,7 +347,7 @@ try { $lock.Dispose() } catch { if ($exitCode -eq 0) { $exitCode = $PDExitCleanu
 if ($exitCode -ne 0) { try { [Console]::Error.WriteLine($PDPublishWarnLiteral) } catch { } }
 } catch {
     # One line, fixed prefix, whitelisted token only: the controller extracts it
-    # from merged Ansible output and never stores the surrounding text.
+    # from the merged launcher output and never stores the surrounding text.
     $tokenText = ''
     try { $tokenText = [string]$_.Exception.Message } catch { }
     if ([string]::IsNullOrWhiteSpace($tokenText)) { try { $tokenText = [string]$_ } catch { } }

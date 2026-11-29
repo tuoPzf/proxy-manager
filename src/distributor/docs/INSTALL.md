@@ -22,11 +22,21 @@
 - 带 systemd 与 `systemctl` 的 Linux。
 - `python3` 3.8 或更新，位于配置项 `python` 指定的路径。
 - `jq` 1.6 或更新。
-- Ansible 传输使用的 `ansible` 与 `ansible-playbook`。
+- 系统 OpenSSH 客户端：`ssh` 与 `scp`（控制端只用它连设备，不再需要 Ansible）。
 - `curl`，每次订阅拉取都使用它。
 - `sha256sum` 与 `flock`（coreutils / util-linux）。
 - `systemd-analyze`，用于 unit 校验（可选；命令缺失时安装器给出警告）。
 - Python 解释器的 PyYAML，仅当订阅源是 Clash YAML 文档时需要。分享链接源（明文或 base64）无需它；缺少该模块时 Clash 源以 `download-failed` 失败。安装器警告但不中止。
+
+### 2.1 SSH 前提
+
+控制端只用系统 `ssh`/`scp` 连接设备，每台设备需要：
+
+- 控制端已有一把可登录该设备的私钥；设备上已登记对应公钥。私钥路径写在 devices 文档的 `transport.key`，必须是绝对路径。
+- 主机密钥已核对：`transport.ssh.known_hosts` 指向已知主机文件，`transport.ssh.strict_host_key` 取 `yes`（最严，推荐）、`accept-new` 或 `no`。使用 `yes` 时先手工 `ssh-keyscan` 并把结果核对后写入该文件。
+- 设备的 `transport.host`、`port`、`user` 可从控制端直接登录；需要跳板时在 `transport.proxy_command` 写完整的 `ProxyCommand` 值（例如 `ssh -W %h:%p jump-host`），其中不得包含换行或其他控制字符。
+- 设备端包头目录（`platform.*.package_root`）对发布账户可写；不可写时给该账户配 `sudo -n` 规则，并在该设备 `transport` 里写 `"sudo": true`。sudo 只用于 Linux 发布脚本；Android 用 `su -c`，Windows 用管理员账户登录。
+- 远端暂存目录（`stage_dir` / `paths.stage`）必须存在且发布账户可写：Linux/Android 用 `mktemp -d` 在那里创建私有 stage，Windows 由发布器创建 `C:\ProgramData` 下的 stage 目录。
 
 设备包引擎资产。构建阶段把校验、采样、评分与规范化委派给一套 jq + shell 引擎。本包在 `<root>/core` 下自带一份，下面的相对路径就指向它。要改用某个设备包的安装，写绝对路径：
 
@@ -91,10 +101,10 @@ install -m 0600 config/config.example.json /etc/proxy-distributor/config.json
 | `engine.*` | jq + shell 引擎资产 |
 | `sources.private_dir` | 私有订阅目录 |
 | `sources.egress` | 订阅出口（`none`、`socks5`、`http`） |
-| `transport.ansible.inventory` | Ansible inventory |
-| `transport.ansible.known_hosts` | Android 主机密钥文件 |
-| `transport.ansible.default_port` / `default_user` / `default_key` | 主机未单独设置时的 inventory 回退值 |
-| `transport.methods` | 本次安装允许使用的传输方式 |
+| `transport.ssh.known_hosts` | 已知主机文件（`-o UserKnownHostsFile`） |
+| `transport.ssh.connect_timeout` | 每次 `ssh`/`scp` 的连接超时（秒） |
+| `transport.ssh.strict_host_key` | `yes`、`accept-new` 或 `no`（`-o StrictHostKeyChecking`） |
+| `transport.methods` | 本次安装允许使用的传输方式（当前为 `ssh`） |
 | `platform.*` | 设备端包根目录、暂存目录与前缀 |
 | `snapshot.*` | 批大小、采样并发、入选节点上限 |
 
@@ -163,7 +173,41 @@ python3 lib/config.py --config /etc/proxy-distributor/config.json \
 | devices | `controller.devices_file`，相对配置目录 | 设备 id、平台、传输方式与主机名、命令、已安装的 package/config/state 路径、健康端口，可选的 owner 规则/入站/DNS |
 | rules | `controller.rules_file`，相对配置目录 | 探针 URL 与大小、池定义（站点检查、take、域名、空池策略）、缺省池 |
 
-- `transport` 声明如何到达设备（`ansible`、`ssh`、`winrm`、`local`）以及 inventory 主机名。认证信息只存在于 Ansible inventory 与 SSH agent 中，从不进入这两份文件。
+- `transport` 声明如何用 SSH 到达设备，并携带每台设备的连接参数：
+  `{"method": "ssh", "host": "…", "port": 22, "user": "…", "key": "/path/id_ed25519", "proxy_command": "…", "sudo": false}`。
+  `port` 可省略（默认 22），`proxy_command` 与 `sudo` 可选。认证材料只存在于控制端的私钥文件与 SSH agent 中，从不进入这两份文件。
+  Windows 设备可再加 `paths.stage` 指定本次使用的完整 stage 路径（必须是 `<platform.windows.package_root>\<stage_prefix><32 hex>` 且不得预先存在）；省略时在该包根目录下创建。
+
+```json
+{
+  "schema_version": 1,
+  "devices": [
+    {
+      "id": "example-device",
+      "platform": "linux",
+      "enabled": true,
+      "transport": {
+        "method": "ssh",
+        "host": "192.0.2.10",
+        "port": 22,
+        "user": "root",
+        "key": "/root/.ssh/id_ed25519",
+        "proxy_command": "ssh -W %h:%p jump-host",
+        "sudo": true
+      },
+      "commands": {"apply": "/opt/proxy-package/bin/apply.sh"},
+      "paths": {
+        "config": "/opt/proxy-package/config.json",
+        "state": "/opt/proxy-package/state",
+        "package": "/opt/proxy-package"
+      },
+      "health_port": 1080
+    }
+  ]
+}
+```
+
+`proxy_command` 与 `sudo` 可省略；`port` 省略时为 22。
 - `controller.old_writer_units` 中的退役 unit 仍处于活动状态时 `--apply` 拒绝运行，先停掉旧的写入方。
 - 一轮运行之前校验两份文档；控制器把同样的检查作为 gate 执行：
 
@@ -239,7 +283,7 @@ systemctl cat proxy-distributor.service proxy-distributor.timer
   --config /etc/proxy-distributor/config.json --apply
 ```
 
-它需要私有订阅源、引擎资产与可达的 inventory。退出码见 `docs/CONTRACT.md`。
+它需要私有订阅源、引擎资产与可达的 SSH 目标。退出码见 `docs/CONTRACT.md`。
 
 ## 8. 升级
 

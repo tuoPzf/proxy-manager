@@ -15,9 +15,21 @@
 
 安装顺序固定：先装三个 agent 包，最后装 `proxy-distributor`。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
 
+控制端不需要 Ansible：它只用 `ssh` 与 `scp` 连设备，凭据是一对本机私钥/设备 `authorized_keys`，`known_hosts` 里要有每台设备的主机键（首次连接先核对指纹），目标端要给出 sudo 或 root 直接执行的规则（发布、取锁与 `bin/apply.sh` 都需要 root 权限）。
+
+四个归档里三个设备包都自带二进制与 geo 数据，因此归档与安装占用如下（十进制近似值，`--without-binaries` 时安装占用回落为纯代码）：
+
+| 包 | 归档 | 解压后安装占用 |
+| --- | --- | --- |
+| `proxy-agent-linux-1.0.0.tar.gz` | ≈41 MB | ≈126 MB |
+| `proxy-agent-android-1.0.0.tar.gz` | ≈21 MB | ≈66 MB |
+| `proxy-agent-windows-1.0.0.zip` | ≈29 MB | ≈81 MB |
+
+二进制版本与许可证见包根 `THIRD-PARTY-LICENSES.md`：Xray-core（MPL-2.0）、jq（MIT）、curl（MIT）、WinSW（MIT，仅 Windows 包使用）。
+
 ## 2. 前置条件
 
-本包不安装 Magisk、不安装 BusyBox、不编译 Xray，也不改 SELinux 策略；以下条件必须自己先满足。
+本包不安装 Magisk、不安装 BusyBox，也不编译 Xray（xray/jq 与 geo 数据随包交付）；也不改 SELinux 策略。以下条件必须自己先满足。
 
 ### 2.1 root 与 SELinux
 
@@ -52,20 +64,22 @@ su -c '/data/adb/magisk/busybox --list | grep -x -e flock -e setsid -e timeout -
 
 ### 2.3 Xray 二进制与 geo 数据
 
-- 来源：上游 `XTLS/Xray-core` 的正式 release，取与本机 ABI 对应的 Android 构建（arm64 设备取 arm64-v8a，32 位设备取 arm32-v7a）。本包不做编译、不问来源，也不改写二进制。
-- 校验：先比对 release 为归档提供的摘要（`.dgst` 的 SHA2-256 行或 `SHA256SUMS`，以 release 页面实际给出的为准），落到手机上再本地复核一次，并确认它是能跑的 Xray 而不是同名替身：
+二进制随包交付，不需要下载：`vendor/android/arm64/` 已含 `xray`、`jq`、`geoip.dat`、`geosite.dat`。`bin/install.sh` 默认把它们安装到 `XRAY_BIN`、`JQ_BIN` 与 `XRAY_ASSET_DIR`；目标已存在不同内容时默认拒绝，`--replace-binaries` 覆盖，`--without-binaries` 回到只用手工放置的二进制。
+
+- 版本：包内副本对应上游 `XTLS/Xray-core` 的正式 release（Android arm64 构建）与 `jqlang/jq` 的 arm64 构建，具体版本记录在 `THIRD-PARTY-LICENSES.md`（Xray-core MPL-2.0、jq MIT）。
+- 校验：安装器对包内 xray 做可执行位、ELF 与 `xray version` 自检，落位后仍可用下面命令复核：
 
 ```
 su -c 'sha256sum /data/adb/phone-services/proxy/xray'
 su -c '/data/adb/phone-services/proxy/xray version'   # 首行形如 Xray <version> ...
 ```
 
-- 位置：二进制与 `geoip.dat`、`geosite.dat` 放在**同一个目录**（默认 `/data/adb/phone-services/proxy/`）。`XRAY_ASSET_DIR` 就是 `XRAY_BIN` 的所在目录，运行期以 `XRAY_LOCATION_ASSET` 指向它。
-- geo 数据：`geoip.dat`/`geosite.dat` 取自同一 release 的 geo 资源（或上游维护的 `v2ray-rules-dat` 等价产物），同样用 sha256 比对。本包自己生成的规则只用字面 domain/IP 列表，不引用 `geoip:`/`geosite:`；这两个文件只有在 base config 或 owner 规则里出现 geo 类别时才必需。缺文件不会被静默忽略：`seed-base.sh` 的 `xray run -test` 不通过就不会生成 base config。
+- 位置：二进制与 `geoip.dat`、`geosite.dat` 放在**同一个目录**（默认 `/data/adb/phone-services/proxy/`）。`XRAY_ASSET_DIR` 就是 `XRAY_BIN` 的所在目录；`lib/paths.sh` 据此导出 `XRAY_LOCATION_ASSET`，`bin/apply.sh` 的 `xray run -test`、`reload.sh` 启动的 `xray run` 与 `seed-base.sh` 的自检都在该环境里执行。
+- geo 数据：`geoip.dat`/`geosite.dat` 随包交付，同样用 sha256 比对。本包自己生成的规则只用字面 domain/IP 列表，不引用 `geoip:`/`geosite:`；这两个文件只有在 base config 或 owner 规则里出现 geo 类别时才必需。缺文件不会被静默忽略：`seed-base.sh` 的 `xray run -test` 不通过就不会生成 base config。
 
 ### 2.4 其余二进制与系统工具
 
-- `jq` 二进制（下文默认 `/data/adb/phone-services/bin/jq`），装完自检：
+- `jq` 二进制随包交付（默认 `/data/adb/phone-services/bin/jq`），装完自检：
 
 ```
 su -c '/data/adb/phone-services/bin/jq --version'
@@ -160,7 +174,7 @@ sh /data/adb/service.d/proxy-package.sh
 
 `bin/status.sh` 只读：不启动、不停止、不改配置。
 
-控制端把 `snapshot.json`、`devices.json`、`rules.json` 写入 `INBOX_DIR`，最后创建 `INBOX_DIR/.ready`。guard 领取后调用 `bin/apply.sh`，校验、采样、构建、`xray run -test`、替换配置、reload、健康探测。
+控制端不需要 Ansible，用 `ssh`/`scp` 把 `snapshot.json`、`devices.json`、`rules.json` 写入 `INBOX_DIR`，最后创建 `INBOX_DIR/.ready`。guard 领取后调用 `bin/apply.sh`，校验、采样、构建、`xray run -test`、替换配置、reload、健康探测。
 
 查看结果：
 

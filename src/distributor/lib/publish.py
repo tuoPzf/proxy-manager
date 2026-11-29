@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Publish one built bundle to every enabled device and record a receipt.
 
-This is the packaged form of the former distribute.sh. Device connection
-details come from the devices document; the inventory, local host aliases,
-platform package roots and engine binaries come from the configuration. The
+Device connection details come from the devices document; the SSH defaults,
+local host paths and platform package roots come from the configuration. The
 three publishers (POSIX shell, Android shell, Windows PowerShell) share one
 claim/attempted contract from ``contract.py``.
+
+Transport is the system OpenSSH client only: ``ssh`` runs the remote publisher
+and ``scp`` uploads the bundle into a private remote stage. Nothing here needs
+an orchestration engine or an inventory.
 """
 import argparse
+import base64
 import concurrent.futures
 import datetime
 import fcntl
@@ -15,12 +19,10 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -37,6 +39,10 @@ import receipt as receipt_module  # noqa: E402
 STOP = {'received': None}
 LIVE = {}
 LIVE_LOCK = threading.RLock()
+
+DEFAULT_SSH_PORT = 22
+USER_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,63}\Z')
+MAX_PROXY_LEN = 1024
 
 
 def _on_signal(signum, _frame):
@@ -63,20 +69,45 @@ class Context:
 
     def __init__(self, config):
         self.config = config
-        self.root = Path(config.get('install.root'))
+        self.root = Path(config.must('install.root'))
         self.config_path = str(Path(config.source).resolve()) if config.source else ''
-        self.inventory = str(config.get('transport.ansible.inventory'))
-        self.local_hosts = set(config.get('transport.ansible.local_hosts'))
-        self.methods = set(config.get('transport.methods'))
-        self.linux_jq = str(config.get('platform.linux.jq'))
-        self.android_jq = str(config.get('platform.android.jq'))
-        self.local_temp = str(config.get('local_temp'))
+        self.methods = set(config.get('transport.methods') or [])
+        self.ssh_known_hosts = str(config.must('transport.ssh.known_hosts'))
+        self.ssh_connect_timeout = int(config.must('transport.ssh.connect_timeout'))
+        self.ssh_strict_host_key = str(config.must('transport.ssh.strict_host_key'))
+        self.linux_jq = str(config.must('platform.linux.jq'))
+        self.android_jq = str(config.must('platform.android.jq'))
+        self.local_temp = str(config.must('local_temp'))
         self.platform_dir = self.root / 'platform'
-        self.ansible_plugins = self.platform_dir / 'ansible' / 'plugins' / 'action'
 
 
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def _device_port(transport):
+    value = transport.get('port', DEFAULT_SSH_PORT)
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError('invalid transport')
+    if isinstance(value, str) and not re.fullmatch(r'[0-9]{1,5}', value):
+        raise ValueError('invalid transport')
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError('invalid transport')
+    return port
+
+
+def connection(device):
+    """Normalised SSH connection parameters for one device."""
+    transport = device['transport']
+    return {
+        'host': transport['host'],
+        'port': str(_device_port(transport)),
+        'user': transport['user'],
+        'key': os.path.expanduser(str(transport['key'])),
+        'proxy_command': transport.get('proxy_command') or '',
+        'sudo': bool(transport.get('sudo', False)),
+    }
 
 
 def validate_inputs(context, bundle, devices_path):
@@ -117,7 +148,25 @@ def validate_inputs(context, bundle, devices_path):
         host = transport.get('host')
         method = transport.get('method')
         if (not isinstance(host, str) or not re.fullmatch(contract.HOST_RE, host) or
-                method not in context.methods):
+                method != 'ssh' or method not in context.methods):
+            raise ValueError('invalid transport')
+        _device_port(transport)
+        user = transport.get('user')
+        if not isinstance(user, str) or not USER_RE.match(user):
+            raise ValueError('invalid transport')
+        key = transport.get('key')
+        if not isinstance(key, str) or not key:
+            raise ValueError('invalid transport')
+        key = os.path.expanduser(key)
+        if (not os.path.isabs(key) or not re.fullmatch(r'/[^\x00-\x1f]*', key) or
+                '/../' in key + '/' or key.endswith('/')):
+            raise ValueError('invalid transport')
+        proxy = transport.get('proxy_command', '') or ''
+        if (not isinstance(proxy, str) or len(proxy) > MAX_PROXY_LEN or
+                any(ord(char) < 32 or ord(char) == 127 for char in proxy)):
+            raise ValueError('invalid transport')
+        sudo = transport.get('sudo', False)
+        if type(sudo) is not bool:
             raise ValueError('invalid transport')
         if device.get('platform') not in contract.PLATFORMS:
             raise ValueError('invalid platform')
@@ -137,24 +186,52 @@ def _quote_powershell(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _ps_encode(script):
+    """UTF-16LE base64 for ``powershell -EncodedCommand`` (never plain text)."""
+    return base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+
+
+def _ssh_base(context, conn):
+    argv = ['ssh',
+            '-p', conn['port'],
+            '-i', conn['key'],
+            '-o', 'BatchMode=yes',
+            '-o', 'ConnectTimeout=%d' % context.ssh_connect_timeout,
+            '-o', 'StrictHostKeyChecking=%s' % context.ssh_strict_host_key,
+            '-o', 'UserKnownHostsFile=%s' % context.ssh_known_hosts]
+    if conn['proxy_command']:
+        argv += ['-o', 'ProxyCommand=%s' % conn['proxy_command']]
+    return argv
+
+
+def _ssh_argv(context, conn, command):
+    return _ssh_base(context, conn) + ['%s@%s' % (conn['user'], conn['host']), command]
+
+
+def _scp_argv(context, conn, locals_, remote_path):
+    argv = ['scp',
+            '-P', conn['port'],
+            '-i', conn['key'],
+            '-o', 'BatchMode=yes',
+            '-o', 'ConnectTimeout=%d' % context.ssh_connect_timeout,
+            '-o', 'StrictHostKeyChecking=%s' % context.ssh_strict_host_key,
+            '-o', 'UserKnownHostsFile=%s' % context.ssh_known_hosts]
+    if conn['proxy_command']:
+        argv += ['-o', 'ProxyCommand=%s' % conn['proxy_command']]
+    return argv + list(locals_) + ['%s@%s:%s' % (conn['user'], conn['host'], remote_path)]
+
+
 def observe(context, device, snapshot_id, deadline):
     """Return the public receipt fields read from the device, or None."""
-    host = device['transport']['host']
     platform = device['platform']
     paths = device.get('paths') if isinstance(device.get('paths'), dict) else {}
     state_dir = paths.get('state')
     config_path = paths.get('config')
     if not state_dir or not config_path:
         return None
-    if host in context.local_hosts:
-        conn = ['-i', 'localhost,', '-c', 'local']
-        target = 'localhost'
-    else:
-        conn = ['-i', context.inventory]
-        target = host
+    conn = connection(device)
     if platform == 'windows':
-        module = 'win_shell'
-        command = (
+        script = (
             "$ErrorActionPreference='Stop'; "
             "$s=Get-Content -Raw -LiteralPath " + _quote_powershell(state_dir + '\\' + contract.STATE_APPLIED_RECORD) +
             " | ConvertFrom-Json; "
@@ -162,8 +239,10 @@ def observe(context, device, snapshot_id, deadline):
             " -ErrorAction SilentlyContinue).Hash; "
             "'" + contract.RECEIPT_MARKER + "' + (@{applied_snapshot_id=$s.applied_snapshot_id;"
             "last_result=$s.last_result;last_error=$s.last_error;config_sha256=$h} | ConvertTo-Json -Compress)")
+        remote = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+                  _ps_encode(script))
+        argv = _ssh_argv(context, conn, remote)
     else:
-        module = 'raw' if platform == 'android' else 'shell'
         jq = context.android_jq if platform == 'android' else context.linux_jq
         applied = state_dir.rstrip('/') + '/' + contract.STATE_APPLIED_RECORD
         command = (
@@ -171,16 +250,17 @@ def observe(context, device, snapshot_id, deadline):
             " -ce '{applied_snapshot_id,last_result,last_error}') || exit 1; "
             'h=$(sha256sum ' + shlex.quote(config_path) + " 2>/dev/null | cut -d ' ' -f 1); "
             "printf '" + contract.RECEIPT_MARKER + "%s\\n" + contract.RECEIPT_HASH_MARKER + "%s\\n' \"$s\" \"$h\"")
-    command_line = ['ansible', target] + conn
-    if platform == 'linux' and target != 'localhost':
-        command_line.append('-b')
-    command_line += ['-m', module, '-a', command]
+        if platform == 'android':
+            command = 'su -c ' + shlex.quote(command)
+        elif conn['sudo']:
+            command = 'sudo -n sh -c ' + shlex.quote(command)
+        argv = _ssh_argv(context, conn, command)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
     key = device['id'] + ':observe'
     try:
-        proc = subprocess.Popen(command_line, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
         with LIVE_LOCK:
             LIVE[key] = proc
@@ -272,13 +352,21 @@ def publisher_command(context, device):
 
 
 def publish_one(context, device, bundle, out_dir, snapshot_id, wait_apply):
+    conn = connection(device)
+    paths = device.get('paths') if isinstance(device.get('paths'), dict) else {}
     env = os.environ.copy()
     env.update({
         'PD_ROOT': str(context.root),
         'PD_CONFIG': context.config_path,
         'PUBLISH_BUNDLE': str(bundle),
-        'PUBLISH_HOST': device['transport']['host'],
+        'PUBLISH_HOST': conn['host'],
         'PUBLISH_DEVICE': device['id'],
+        'PUBLISH_PORT': conn['port'],
+        'PUBLISH_USER': conn['user'],
+        'PUBLISH_KEY': conn['key'],
+        'PUBLISH_PROXY': conn['proxy_command'],
+        'PUBLISH_SUDO': '1' if conn['sudo'] else '0',
+        'PUBLISH_STAGE_DIR': str(paths.get('stage') or ''),
     })
     error = None
     cleanup = None
@@ -323,12 +411,15 @@ def publish_one(context, device, bundle, out_dir, snapshot_id, wait_apply):
         elif code == 0:
             if device['platform'] == 'windows' and cleanup_unconfirmed(output):
                 cleanup = 'unconfirmed'
+        elif code == contract.EXIT_BUSY:
+            # A device held the operation lock or reported an unfinished attempt.
+            error = 'inbox-busy'
         elif device['platform'] == 'windows' and (code == contract.EXIT_CLEANUP or cleanup_unconfirmed(output)):
             cleanup = 'unconfirmed'
         else:
             error = 'publish-failed'
     publish_status = 'published' if error is None else (
-        'failed' if error == 'publisher-unavailable' else 'unknown')
+        'failed' if error in ('publisher-unavailable', 'inbox-busy') else 'unknown')
     if publish_status != 'published' and STOP['received'] is not None:
         return False
     record = receipt_module.build(
@@ -432,80 +523,128 @@ def distribute(context, bundle, devices_path, out_dir, parallel, wait_apply):
 
 
 # -- Windows launcher ----------------------------------------------------
-def _windows_playbook(context):
-    play = r'''- hosts: all
-  gather_facts: false
-  tasks:
-    - name: Create private stage
-      ansible.windows.win_shell: |
-        $ErrorActionPreference = 'Stop'
-        $path = "{{ lookup('env', 'PD_WINDOWS_ROOT') }}\{{ lookup('env', 'PUB_STAGE') }}"
-        if (Test-Path -LiteralPath $path) { throw 'stage-exists' }
-        $acl = New-Object Security.AccessControl.DirectorySecurity
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
-          $principal = New-Object Security.Principal.SecurityIdentifier($sid)
-          $rule = New-Object Security.AccessControl.FileSystemAccessRule($principal, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
-          $acl.AddAccessRule($rule)
-        }
-        $null = [IO.Directory]::CreateDirectory($path, $acl)
-        $actual = Get-Acl -LiteralPath $path
-        $rules = @($actual.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-        if (-not $actual.AreAccessRulesProtected -or $rules.Count -ne 2) { throw 'stage-acl-invalid' }
-        foreach ($rule in $rules) {
-          if ($rule.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544') -or $rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) { throw 'stage-acl-invalid' }
-        }
-    - name: Transfer inputs
-      ansible.windows.win_copy:
-        src: "{{ lookup('env', 'PUBLISH_BUNDLE') }}/{{ item }}"
-        dest: "{{ lookup('env', 'PD_WINDOWS_ROOT') }}\{{ lookup('env', 'PUB_STAGE') }}\{{ item }}"
-      loop: [snapshot.json, devices.json, rules.json]
-    - name: Transfer publisher
-      ansible.windows.win_copy:
-        src: "{{ lookup('env', 'PD_ROOT') }}/platform/windows/publish_windows.ps1"
-        dest: "{{ lookup('env', 'PD_WINDOWS_ROOT') }}\state\{{ lookup('env', 'PD_PUBLISHER_PREFIX') }}{{ lookup('env', 'PUB_STAGE') }}.ps1"
-    - name: Transfer contract
-      ansible.windows.win_copy:
-        src: "{{ lookup('env', 'PD_ROOT') }}/lib/generated/contract.ps1"
-        dest: "{{ lookup('env', 'PD_WINDOWS_ROOT') }}\state\{{ lookup('env', 'PD_CONTRACT_FILE') }}"
-    - name: Publish
-      ansible.windows.win_shell: "& '{{ lookup('env', 'PD_WINDOWS_ROOT') }}\\state\\{{ lookup('env', 'PD_PUBLISHER_PREFIX') }}{{ lookup('env', 'PUB_STAGE') }}.ps1' -Stage '{{ lookup('env', 'PUB_STAGE') }}' -Contract '{{ lookup('env', 'PD_WINDOWS_ROOT') }}\\state\\{{ lookup('env', 'PD_CONTRACT_FILE') }}'"
-'''
-    return play
+def _win_remote_path(path):
+    """Remote scp path: forward slashes, drive letters kept (C:/...)."""
+    return str(path).replace('\\', '/')
+
+
+def _startswith_stage_prefix(name, prefix):
+    if not name.startswith(prefix):
+        return False
+    suffix = name[len(prefix):]
+    return bool(re.fullmatch(r'[a-f0-9]{32}', suffix))
+
+
+def _win_cleanup(context, conn, stage_dir, publisher_path):
+    script = ('Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue; '
+              'Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue; exit 0' %
+              (_quote_powershell(stage_dir), _quote_powershell(publisher_path)))
+    remote = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+              _ps_encode(script))
+    try:
+        subprocess.run(_ssh_argv(context, conn, remote), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def launcher(mode):
-    """Run the Windows playbook; returns ansible-playbook's exit code."""
+    """Publish the Windows bundle over scp + ssh; returns the remote exit code."""
     if mode != 'windows':
         return contract.EXIT_CONFIG
     try:
         host = os.environ['PUBLISH_HOST']
+        conn = {
+            'host': host,
+            'port': os.environ['PUBLISH_PORT'],
+            'user': os.environ['PUBLISH_USER'],
+            'key': os.environ['PUBLISH_KEY'],
+            'proxy_command': os.environ.get('PUBLISH_PROXY', ''),
+        }
         config = config_module.load(os.environ['PD_CONFIG'])
     except (KeyError, config_module.ConfigError):
-        print('distribute: launcher configuration missing', file=sys.stderr)
+        print('PUBLISH-ERROR:publish-failed', file=sys.stderr)
         return contract.EXIT_CONFIG
     context = Context(config)
-    stage = str(config.get('platform.windows.stage_prefix')) + uuid.uuid4().hex
-    env = os.environ.copy()
-    env.update({
-        'ANSIBLE_ACTION_PLUGINS': str(context.ansible_plugins),
-        'PUB_STAGE': stage,
-        'PD_WINDOWS_ROOT': str(config.get('platform.windows.package_root')),
-        'PD_PUBLISHER_PREFIX': str(config.get('platform.windows.publisher_prefix')),
-        'PD_CONTRACT_FILE': str(config.get('platform.windows.contract_file')),
-    })
-    inventory = context.inventory if host not in context.local_hosts else 'localhost,'
-    conn = ['-c', 'local'] if host in context.local_hosts else []
-    play = _windows_playbook(context)
-    tmpdir = tempfile.mkdtemp(prefix='pd-play-', dir=context.local_temp)
+    if not (re.fullmatch(r'[0-9]{1,5}', conn['port']) and USER_RE.match(conn['user'])):
+        print('PUBLISH-ERROR:publish-failed', file=sys.stderr)
+        return contract.EXIT_CONFIG
+
+    install_root = Path(config.must('install.root'))
+    root = str(config.must('platform.windows.package_root'))
+    prefix = str(config.must('platform.windows.stage_prefix'))
+    publisher_prefix = str(config.must('platform.windows.publisher_prefix'))
+    contract_name = str(config.must('platform.windows.contract_file'))
+    local_publisher = install_root / 'platform' / 'windows' / 'publish_windows.ps1'
+    local_contract = install_root / 'lib' / 'generated' / 'contract.ps1'
+    if not local_publisher.is_file() or not local_contract.is_file():
+        print('PUBLISH-ERROR:publish-failed', file=sys.stderr)
+        return contract.EXIT_CONFIG
+
+    override = (os.environ.get('PUBLISH_STAGE_DIR') or '').strip()
+    if override:
+        stage_dir = override.rstrip('\\/')
+        stage = re.split(r'[\\/]', stage_dir)[-1]
+        if not _startswith_stage_prefix(stage, prefix) or '\x00' in stage_dir:
+            print('PUBLISH-ERROR:stage-invalid', file=sys.stderr)
+            return contract.EXIT_FAILED
+    else:
+        stage = prefix + uuid.uuid4().hex
+        stage_dir = root + '\\' + stage
+
+    state_dir = root + '\\state'
+    publisher_path = state_dir + '\\' + publisher_prefix + stage + '.ps1'
+    contract_path = state_dir + '\\' + contract_name
+    remote_stage = _win_remote_path(stage_dir).rstrip('/') + '/'
+
+    # 1. private stage (the publisher protects the tree, but the directory must
+    #    exist before scp can write into it).
+    create = ("$ErrorActionPreference='Stop'; "
+              "$null=[IO.Directory]::CreateDirectory(%s); "
+              "if (Test-Path -LiteralPath %s) { throw 'stage-invalid' }; "
+              "$null=[IO.Directory]::CreateDirectory(%s);" %
+              (_quote_powershell(state_dir), _quote_powershell(stage_dir),
+               _quote_powershell(stage_dir)))
+    remote = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+              _ps_encode(create))
     try:
-        playbook = Path(tmpdir) / 'publish.yml'
-        playbook.write_text(play, encoding='utf-8')
-        os.chmod(playbook, 0o600)
-        return subprocess.run(['ansible-playbook', '-i', inventory, '--limit', host] + conn +
-                              [str(playbook)], env=env, stdin=subprocess.DEVNULL).returncode
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        code = subprocess.run(_ssh_argv(context, conn, remote), stdin=subprocess.DEVNULL).returncode
+    except OSError:
+        print('PUBLISH-ERROR:publish-failed', file=sys.stderr)
+        return contract.EXIT_FAILED
+    if code != 0:
+        print('PUBLISH-ERROR:publish-failed', file=sys.stderr)
+        return code or contract.EXIT_FAILED
+
+    transfers = []
+    bundle = os.environ.get('PUBLISH_BUNDLE', '')
+    for name in contract.BUNDLE_FILES:
+        transfers.append((str(Path(bundle) / name), remote_stage + name))
+    transfers.append((str(local_publisher), _win_remote_path(publisher_path)))
+    transfers.append((str(local_contract), _win_remote_path(contract_path)))
+    for local, remote_path in transfers:
+        try:
+            rc = subprocess.run(_scp_argv(context, conn, [local], remote_path),
+                                stdin=subprocess.DEVNULL).returncode
+        except OSError:
+            rc = None
+        if rc != 0:
+            _win_cleanup(context, conn, stage_dir, publisher_path)
+            print('PUBLISH-ERROR:publish-failed', file=sys.stderr)
+            return contract.EXIT_FAILED
+
+    run_script = ("$ErrorActionPreference='Stop'; & %s -Stage %s -Contract %s; exit $LASTEXITCODE" %
+                  (_quote_powershell(publisher_path), _quote_powershell(stage),
+                   _quote_powershell(contract_path)))
+    remote = ('powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+              _ps_encode(run_script))
+    try:
+        code = subprocess.run(_ssh_argv(context, conn, remote), stdin=subprocess.DEVNULL).returncode
+    except OSError:
+        code = contract.EXIT_FAILED
+    if code not in (0, contract.EXIT_CLEANUP):
+        _win_cleanup(context, conn, stage_dir, publisher_path)
+    return code
 
 
 def main(argv=None):

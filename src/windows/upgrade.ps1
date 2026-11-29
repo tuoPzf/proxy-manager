@@ -4,7 +4,7 @@
 #
 # Only code moves: the entry scripts, lib/, platform/, docs/, VERSION, the bundle
 # manifest and the configuration schema/example. state/, inbox/, logs/,
-# config/package.config.json, the device record and operator-supplied binaries are
+# config/package.config.json, the device record and the installed binaries are
 # never touched.
 #
 # The installed tree is copied to state\upgrade-backup\<token>\tree\ with
@@ -213,7 +213,8 @@ try {
                 $executable = if ($service -eq $P.SupervisorService) { $P.PowerShell } else { $P.Xray }
                 $argumentText = if ($service -eq $P.SupervisorService) { Get-SupervisorArgumentText $P } else { ConvertTo-ProxyArgv @('run', '-config', $P.Config) }
                 $description = if ($service -eq $P.SupervisorService) { $P.SupervisorDescription } else { $P.XrayDescription }
-                $xml = Get-ServiceDefinitionXml -Package $P -ServiceName $service -Description $description -Executable $executable -ArgumentText $argumentText
+                $assetDirectory = if ($service -eq $P.SupervisorService) { '' } else { $P.XrayAsset }
+                $xml = Get-ServiceDefinitionXml -Package $P -ServiceName $service -Description $description -Executable $executable -ArgumentText $argumentText -XrayAsset $assetDirectory
                 $path = Join-Path $P.Bin ($service + '.xml')
                 if ((-not (Test-Path -LiteralPath $path -PathType Leaf)) -or ([IO.File]::ReadAllText($path) -ne $xml)) {
                     Write-AtomicFile -Path $path -Text $xml

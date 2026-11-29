@@ -3,7 +3,14 @@
      deployment path, service name or timeout. Two services are rendered from it:
      the supervisor and the Xray runtime. WinSW requires the executable wrapper
      and its configuration to share a base name in the same directory, which
-     install.ps1 preserves by writing <bin>\<service>.exe and <bin>\<service>.xml. -->
+     install.ps1 preserves by writing <bin>\<service>.exe and <bin>\<service>.xml.
+
+     The <env> line is optional: install.ps1 passes XRAY_ASSET (the directory that
+     holds paths.config, where geoip.dat/geosite.dat are copied) for the Xray
+     service only, so the Xray process sees XRAY_LOCATION_ASSET. For the
+     supervisor, or when no asset directory is supplied, the whole line is
+     dropped instead of being rendered empty. WinSW 2.x copies every <env>
+     element into the child process environment. -->
 <service>
   <id>@SERVICE_ID@</id>
   <name>@SERVICE_NAME@</name>
@@ -11,6 +18,7 @@
   <executable>@EXECUTABLE@</executable>
   <arguments>@ARGUMENTS@</arguments>
   <workingdirectory>@WORKING_DIRECTORY@</workingdirectory>
+  <env name="XRAY_LOCATION_ASSET" value="@XRAY_ASSET@"/>
   <logpath>@LOG_PATH@</logpath>
   <log mode="@LOG_MODE@">
     <sizeThreshold>@LOG_SIZE_KB@</sizeThreshold>

@@ -20,6 +20,8 @@ core/  schema/  platform/  bin/  lib/  VERSION
 
 安装器记录的 `installed.manifest` 与 `PREFIX/MANIFEST.sha256` 随升级一起更新。
 
+`XRAY_LOCATION_ASSET` 不是配置文件：它在运行期由 `lib/paths.sh` 从 `XRAY_BIN` 所在目录派生并导出，`xray run -test`、`reload.sh` 启动的 Xray 与 `seed-base.sh` 都用同一个值，因此随代码升级自然生效，没有单独的 drop-in 或环境文件需要刷新。
+
 ## 过程
 
 在新 bundle 目录执行：

@@ -1,0 +1,5 @@
+# Rendered by proxy-package bin/install.sh into XRAY_ASSET_DROPIN and removed by
+# bin/uninstall.sh. It is the only place this package tells Xray where its geo
+# data lives, so the asset directory never has to be baked into the Xray unit.
+[Service]
+Environment="XRAY_LOCATION_ASSET=@XRAY_ASSET_DIR@"

@@ -8,7 +8,9 @@
 #
 # The three units this package rendered are stopped and disabled before their
 # files go away; an uninstall that left a unit pointing at deleted code would be
-# worse than no uninstall. A repeated run is idempotent.
+# worse than no uninstall. The Xray asset drop-in recorded by install.sh is
+# deleted the same way, and only while its bytes still match the record. A
+# repeated run is idempotent.
 set -eu
 umask 077
 PKG_ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd) || exit 1
@@ -74,6 +76,9 @@ done < "$INSTALLED_MANIFEST"
 for dir in platform/"$PLATFORM"/units platform/"$PLATFORM" platform schema core lib bin docs config; do
     rmdir -- "$PREFIX/$dir" 2>/dev/null || :
 done
+# The Xray asset drop-in lives beside the operator's Xray unit, outside PREFIX;
+# its own directory is only removed when this uninstall left it empty.
+rmdir -- "$XRAY_ASSET_DROPIN_DIR" 2>/dev/null || :
 
 rm -f -- "$INSTALLED_MANIFEST" || die 'cannot remove the installation record'
 

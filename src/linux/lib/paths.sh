@@ -7,10 +7,10 @@
 # ever evaluated as shell. A missing key, an unknown key, a duplicate key or a
 # value of the wrong kind stops the caller before anything is written.
 
-CONF_KEYS='PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_BIN JQ_BIN CURL_BIN
-SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR LOGROTATE_DIR
-XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK HEALTH_TIMEOUT APPLY_SETTLE_SECONDS
-SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END'
+CONF_KEYS='PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN
+XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR
+LOGROTATE_DIR XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK HEALTH_TIMEOUT
+APPLY_SETTLE_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END'
 
 conf_keys() { printf '%s\n' $CONF_KEYS; }
 
@@ -77,7 +77,7 @@ conf_load() { # FILE
 # Strips a trailing slash from every path key (a lone "/" is kept) so derived
 # paths never contain "//" and comparisons are exact.
 conf_normalize() {
-    for cn_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_BIN JQ_BIN \
+    for cn_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_BIN JQ_BIN \
         CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR \
         LOGROTATE_DIR; do
         eval "cn_val=\$$cn_key"
@@ -100,8 +100,8 @@ conf_require() {
 
 conf_validate() {
     conf_require
-    for cv_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_BIN JQ_BIN \
-        CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR \
+    for cv_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN \
+        XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR \
         LOGROTATE_DIR; do
         eval "cv_val=\$$cv_key"
         valid_abs "$cv_val" || die "$cv_key must be an absolute path"
@@ -128,6 +128,9 @@ conf_derive() {
     APPLY_UNIT=$UNIT_PREFIX-apply.service
     TIMER_UNIT=$UNIT_PREFIX.timer
     LOGROTATE_FILE=$LOGROTATE_DIR/$UNIT_PREFIX
+    # The drop-in lives beside the Xray unit and tells it where the geo data this
+    # package publishes is; XRAY_ASSET_DROPIN_DIR is its (package-created) parent.
+    XRAY_ASSET_DROPIN_DIR=${XRAY_ASSET_DROPIN%/*}
     DEVICE_FILE=$STATE_DIR/device-id
     INSTALLED_MANIFEST=$STATE_DIR/installed.manifest
     GUARD_LOG=$LOG_DIR/guard.log
@@ -137,11 +140,13 @@ conf_derive() {
 }
 
 conf_export() {
-    export PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_BIN JQ_BIN CURL_BIN
+    export PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN
+    export XRAY_BIN JQ_BIN CURL_BIN
     export SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR LOGROTATE_DIR
     export XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK HEALTH_TIMEOUT
     export APPLY_SETTLE_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
     export PLATFORM_DIR GUARD_UNIT APPLY_UNIT TIMER_UNIT LOGROTATE_FILE
+    export XRAY_ASSET_DROPIN_DIR
     export DEVICE_FILE INSTALLED_MANIFEST GUARD_LOG APPLIED_STATE PENDING_STATE
     export RESULT_STATE CONF_FILE
 }
@@ -158,6 +163,7 @@ conf_render() { # SRC DST
         -e "s|@INBOX_DIR@|$INBOX_DIR|g" \
         -e "s|@LOG_DIR@|$LOG_DIR|g" \
         -e "s|@XRAY_CONFIG@|$XRAY_CONFIG|g" \
+        -e "s|@XRAY_ASSET_DIR@|$XRAY_ASSET_DIR|g" \
         -e "s|@XRAY_UNIT@|$XRAY_UNIT|g" \
         -e "s|@UNIT_PREFIX@|$UNIT_PREFIX|g" \
         -e "s|@GUARD_TICK@|$GUARD_TICK|g" \

@@ -197,7 +197,7 @@ want_python=$(cfg_get "$config_to_use" python)
     { echo 'python 3.8 or newer is required' >&2; exit 1; }
 
 missing=0
-for tool in jq ansible ansible-playbook sha256sum flock curl; do
+for tool in jq ssh scp sha256sum flock curl; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing dependency: $tool" >&2; missing=1; }
 done
 [ "$missing" -eq 0 ] || exit 1

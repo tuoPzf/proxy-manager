@@ -67,13 +67,15 @@ systemctl restart UNIT_PREFIX.timer
 
 ## Unit 模板
 
-`platform/linux/units/*.in` 与 `logrotate.conf.in` 作为代码被替换，但 `SYSTEMD_UNIT_DIR` 与 `LOGROTATE_DIR` 中已渲染的文件不会由升级重写：已安装的 unit 可能被主机上的人改过。若模板现在的渲染结果不同，`bin/upgrade.sh` 会报告，并把决定留给操作者：
+`platform/linux/units/*.in` 与 `logrotate.conf.in` 作为代码被替换，但 `SYSTEMD_UNIT_DIR`、`LOGROTATE_DIR` 与 `XRAY_ASSET_DROPIN` 中已渲染的文件不会由升级重写：已安装的 unit 或 drop-in 可能被主机上的人改过。若模板现在的渲染结果不同，`bin/upgrade.sh` 会报告，并把决定留给操作者：
 
 ```
 bin/install.sh --update-units
 ```
 
 该路径只在已渲染文件的当前字节仍与 `state/installed.manifest` 记录一致时才替换；被改过的 unit 会被拒绝。之后重跑 `systemctl daemon-reload`（安装器会做）。
+
+Xray 的 geo 资源 drop-in（`XRAY_ASSET_DROPIN`，导出 `XRAY_LOCATION_ASSET`）属于同一类派生文件：升级只会报告它的渲染差异，不直接改写；`XRAY_ASSET_DIR` 变更后必须显式 `bin/install.sh --update-units` 才会重渲染。
 
 ## 手工回滚
 

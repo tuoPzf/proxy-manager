@@ -49,7 +49,7 @@ docs/                           本文件、INSTALL.md、UPGRADE.md
 | `STATE_DIR` | 路径 | 私有 0700 状态目录 |
 | `INBOX_DIR` | 路径 | 控制端发布输入目录 |
 | `LOG_DIR` | 路径 | guard/firewall 日志目录 |
-| `XRAY_BIN` | 可执行 | Xray 二进制 |
+| `XRAY_BIN` | 可执行 | Xray 二进制；`geoip.dat`/`geosite.dat` 与它同目录，派生出的 `XRAY_ASSET_DIR` 与 `XRAY_LOCATION_ASSET` 由 `lib/paths.sh` 导出 |
 | `JQ_BIN` | 可执行 | jq 二进制 |
 | `BUSYBOX_BIN` | 可执行 | 所有 shell 工具使用的 BusyBox |
 | `SYSTEM_BIN` | 路径 | Android 系统工具目录（sh、ss、curl、iptables、ip、sysctl） |
@@ -72,6 +72,8 @@ docs/                           本文件、INSTALL.md、UPGRADE.md
 | `SAMPLE_PORT_WINDOW_START` / `SAMPLE_PORT_WINDOW_END` | 端口 | 探针端口窗口 `[START, END)` |
 
 `config/android.conf.schema.json` 记录同一组键；`bin/install.sh` 会比较两份列表，不一致就拒绝安装，因此 schema 不会与解析器脱节。
+
+二进制随包交付：`vendor/android/arm64/`（`xray`、`jq`、`geoip.dat`、`geosite.dat`）由 `bin/install.sh` 安装到 `XRAY_BIN`、`JQ_BIN` 与 `XRAY_ASSET_DIR`，`--without-binaries` 时才使用系统/手工放置的版本。归档约 21 MB，装完约 66 MB；版本与许可证见包根 `THIRD-PARTY-LICENSES.md`（Xray-core MPL-2.0、jq MIT、curl MIT、WinSW MIT）。
 
 ## 收件箱（inbox）契约
 
