@@ -34,6 +34,7 @@
     "FW_ALIAS_SOCKS_PORT",
     "FW_ALIAS_HTTP_PORT",
     "FW_ALIAS_HEALTH_PORT",
+    "FW_BASELINE_REQUIRED",
     "EXEMPT_UIDS",
     "EXEMPT_DESTS",
     "GUARD_TICK",
@@ -42,7 +43,9 @@
     "SSHD_RETRY_SECONDS",
     "ATTEMPTED_ORPHAN_SECONDS",
     "SAMPLE_PORT_WINDOW_START",
-    "SAMPLE_PORT_WINDOW_END"
+    "SAMPLE_PORT_WINDOW_END",
+    "GUARD_MANAGED_EVERY",
+    "HEALTH_EXTERNAL_EVERY"
   ],
   "definitions": {
     "absolute_path": {
@@ -93,10 +96,10 @@
       "pattern": "^[a-z][a-z0-9-]{0,47}$",
       "description": "Base name of the rendered boot hook (without .sh)."
     },
-    "SSHD_BIN": {"$ref": "#/definitions/executable_path", "description": "Phone sshd binary."},
-    "SSHD_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Phone sshd configuration (read only for the port)."},
-    "SSHD_LIB": {"$ref": "#/definitions/absolute_path", "description": "Library directory for the phone sshd."},
-    "SSHD_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Optional sshd port to supervise, 1..65535. Empty or absent means: read the Port line of SSHD_CONFIG. When neither yields a port the guard logs sshd=port-unknown and starts nothing."},
+    "SSHD_BIN": {"$ref": "#/definitions/executable_path", "description": "Retained key: operator-supplied sshd binary path. The value is validated only; this version does not supervise, start or signal sshd. A nonexistent path is a normal machine."},
+    "SSHD_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Retained key: operator-supplied sshd configuration path. Validated only; this version does not read it and does not supervise sshd."},
+    "SSHD_LIB": {"$ref": "#/definitions/absolute_path", "description": "Retained key: operator-supplied library directory for the target device's sshd. Validated only; not used."},
+    "SSHD_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Retained key: optional sshd port, 1..65535; empty or absent is allowed. The value is validated only - this version neither supervises nor starts sshd, so no port is watched."},
     "SOCKS_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback SOCKS listener."},
     "HTTP_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback HTTP listener."},
     "HEALTH_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Health probe listener (pm-health-socks)."},
@@ -110,11 +113,17 @@
     "FW_ALIAS_SOCKS_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for socks."},
     "FW_ALIAS_HTTP_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for http."},
     "FW_ALIAS_HEALTH_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for health."},
+    "FW_BASELINE_REQUIRED": {
+      "type": "string",
+      "x-kind": "yes-no",
+      "enum": ["yes", "no"],
+      "description": "Kept for configuration compatibility. The takeover gate is unconditional: a missing or drifting pre-install baseline always refuses `ensure`, and this value no longer relaxes it."
+    },
     "EXEMPT_UIDS": {
       "type": "string",
       "x-kind": "uid-list",
       "pattern": "^[0-9 -]+$",
-      "description": "Space-separated owner uids or lo-hi ranges that bypass capture."
+      "description": "Space-separated owner uids or lo-hi ranges that bypass capture. Application uids are assigned per device, so the shipped example lists only the system uid range; the target device's app uids are read there (pm list packages -U) and added by the operator."
     },
     "EXEMPT_DESTS": {
       "type": "string",
@@ -125,9 +134,11 @@
     "GUARD_TICK": {"type": "integer", "x-kind": "uint", "minimum": 5, "maximum": 86400, "description": "Guard loop interval in seconds."},
     "HEALTH_TIMEOUT": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 3600, "description": "Probe timeout in seconds."},
     "APPLY_SETTLE_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 0, "maximum": 600, "description": "Delay between config install and probe."},
-    "SSHD_RETRY_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 86400, "description": "Minimum interval between sshd spawn attempts."},
+    "SSHD_RETRY_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 86400, "description": "Retained key for configuration compatibility. Validated only; this version does not supervise or start sshd, so no retry interval is used."},
     "ATTEMPTED_ORPHAN_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 60, "maximum": 86400, "description": "Quiet window before an orphan inbox attempt is retired."},
     "SAMPLE_PORT_WINDOW_START": {"type": "integer", "x-kind": "uint", "minimum": 1024, "maximum": 65535, "description": "First probe port (inclusive)."},
-    "SAMPLE_PORT_WINDOW_END": {"type": "integer", "x-kind": "uint", "minimum": 1025, "maximum": 65536, "description": "Probe port window end (exclusive)."}
+    "SAMPLE_PORT_WINDOW_END": {"type": "integer", "x-kind": "uint", "minimum": 1025, "maximum": 65536, "description": "Probe port window end (exclusive)."},
+    "GUARD_MANAGED_EVERY": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 10000, "default": 10, "description": "Optional. Run the non-gating drift diagnostic (firewall-baseline.sh --check-managed, a second classification on the capture taken for --check-owned) once every N guard ticks. 1 = every tick. Absent or empty uses 10. The gating --check-owned verdict and any repair run on every tick regardless."},
+    "HEALTH_EXTERNAL_EVERY": {"type": "integer", "x-kind": "uint", "minimum": 0, "maximum": 86400, "default": 300, "description": "Optional. Seconds between external 204 health probes on the guard tick; the local proof (pid/starttime/argv/listener inode) still runs every tick. 0 = probe every tick. Absent or empty uses 300. A failed probe backs off 60, 120, then 300 s; a success, a new generation or a restart resets the schedule."}
   }
 }

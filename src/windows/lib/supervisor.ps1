@@ -1,15 +1,25 @@
 # lib/supervisor.ps1 - WinSW service entry for the package supervisor.
 #
-# The service never fetches inputs and never schedules measurements. It polls the
-# inbox, defers to lib/apply.ps1 for a published bundle, and performs the one
-# health probe / reload recovery pass per supervisor.health_interval_seconds.
+# The supervisor never fetches inputs, never schedules measurements and never
+# touches a transaction lock directly. It has exactly two jobs:
 #
-# A pending transaction suspends all automatic work: only an operator settles it.
+#   * when the inbox holds a committed bundle (bundle-<snapshot>-<attempt> with
+#     bundle.json), a pending transaction, or a leftover claim, run apply.ps1
+#     once. apply.ps1 owns the only transaction lock and does the reconcile /
+#     claim / commit;
+#   * on its health interval, run apply.ps1 -Guard, the read-only health tick.
+#
+# A frozen device refuses both (exit 10) and the supervisor only logs it: it
+# never clears a freeze and never retries faster than its poll interval.
+#
+# At boot the supervisor starts the installed Xray service when it is stopped
+# and not disabled. That is the one startup action the old supervisor also
+# performed, and it is required because Xray is registered Manual by default;
+# install itself still never starts the service.
 [CmdletBinding()]
 param([string]$Device = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'paths.ps1')
-. (Join-Path $PSScriptRoot 'inbox.ps1')
 $P = Get-Package -PackageRoot (Split-Path $PSScriptRoot -Parent) -RequireDevice
 
 function Write-ServiceLog([string]$Message) {
@@ -22,76 +32,76 @@ if ($Device -and $Device -cne $P.Device) {
 }
 if (-not (Test-Path -LiteralPath $P.ApplyScript -PathType Leaf)) { Write-ServiceLog 'apply-entry-missing'; exit 1 }
 
-$interval = [Diagnostics.Stopwatch]::StartNew()
-$nextHealth = $P.Supervisor.HealthIntervalSeconds
-$bootStart = $true
-$reloadAllowed = $true
-$lastHealth = $null
-$lastLoop = $null
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$nextHealth = 0.0
+$bootHandled = $false
+$lastHealth = ''
+$lastLoop = ''
+
+function Test-InboxHasWork {
+    param([hashtable]$Package)
+    if (Test-Path -LiteralPath $Package.Pending -PathType Leaf) { return $true }
+    if (-not (Test-Path -LiteralPath $Package.Inbox -PathType Container)) { return $false }
+    $claimed = @(Get-ChildItem -LiteralPath $Package.Inbox -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'claimed-*' })
+    if ($claimed.Count -gt 0) { return $true }
+    foreach ($directory in @(Get-ChildItem -LiteralPath $Package.Inbox -Directory -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -like 'bundle-*' })) {
+        if (Test-Path -LiteralPath (Join-Path $directory.FullName 'bundle.json') -PathType Leaf) { return $true }
+    }
+    return $false
+}
+
+function Invoke-ApplyEntry {
+    param([hashtable]$Package, [string[]]$Arguments)
+    $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $Package.ApplyScript) + $Arguments
+    $process = Start-ProxyCommand -Exe $Package.PowerShell -ArgumentList $argv
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $null = $process.WaitForExit()
+        $code = $process.ExitCode
+        $text = ''
+        try { $text = ([string]$stdout.GetAwaiter().GetResult()).Trim() } catch { }
+        try { $null = $stderr.GetAwaiter().GetResult() } catch { }
+        return @{ Code = $code; Text = $text }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 Write-ServiceLog 'supervisor-started'
 while ($true) {
     try {
-        $workLock = Open-ProxyLock $P.WorkLock
-        if ($workLock) {
-            try {
-                if ($bootStart -or $interval.Elapsed.TotalSeconds -ge $nextHealth) {
-                    $applyLock = Open-ProxyLock $P.ApplyLock
-                    if ($applyLock) {
-                        try {
-                            if (Test-Path -LiteralPath $P.Pending) {
-                                try {
-                                    $pendingState = Get-Content -LiteralPath $P.Pending -Raw -Encoding UTF8 | ConvertFrom-Json
-                                    if ($pendingState.stage -eq 'pre-write' -and
-                                        $pendingState.last_good_sha256 -match '\A[0-9a-f]{64}\z' -and
-                                        (Get-FileSha256 -Path $P.Config) -ieq $pendingState.last_good_sha256) {
-                                        [IO.File]::Delete($P.Pending)
-                                        Write-ServiceLog 'pre-write-pending-cleared'
-                                    }
-                                } catch { Write-ServiceLog 'pending-inspection-failed' }
-                            }
-                            if (Test-Path -LiteralPath $P.Pending) {
-                                if ($lastHealth -ne 'pending-transaction') { Write-ServiceLog 'pending-transaction: automatic work suspended' }
-                                $lastHealth = 'pending-transaction'
-                            } elseif (Test-Path -LiteralPath $P.Config -PathType Leaf) {
-                                if ($bootStart) {
-                                    $bootStart = $false
-                                    $service = Get-Service -Name $P.XrayService
-                                    try {
-                                        if ($service.Status -eq 'Stopped' -and $service.StartType -ne 'Disabled') {
-                                            Start-Service -InputObject $service
-                                        }
-                                    } finally { $service.Dispose() }
-                                } elseif (Test-Path -LiteralPath $P.Applied -PathType Leaf) {
-                                    $health = Invoke-ProxyCommand -Exe $P.PowerShell -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $P.HealthScript) -TimeoutMilliseconds ($P.Supervisor.HealthTimeoutSeconds * 1000)
-                                    $healthState = "health-exit=$($health.Code)"
-                                    if ($lastHealth -ne $healthState) { Write-ServiceLog $healthState }
-                                    $lastHealth = $healthState
-                                    if ($health.Code -in @(0, 2)) { $reloadAllowed = $true }
-                                    elseif ($reloadAllowed -and $health.Code -ne 125) {
-                                        $reloadAllowed = $false
-                                        $service = Get-Service -Name $P.XrayService
-                                        try {
-                                            if ($service.StartType -ne 'Disabled') {
-                                                $reload = Invoke-ProxyCommand -Exe $P.PowerShell -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $P.ReloadScript) -TimeoutMilliseconds ($P.Supervisor.ReloadTimeoutSeconds * 1000)
-                                                Write-ServiceLog "health-reload-exit=$($reload.Code)"
-                                            }
-                                        } finally { $service.Dispose() }
-                                    }
-                                }
-                            }
-                        } finally {
-                            $nextHealth = $interval.Elapsed.TotalSeconds + $P.Supervisor.HealthIntervalSeconds
-                            $applyLock.Dispose()
-                        }
+        if (-not $bootHandled) {
+            $bootHandled = $true
+            $service = Get-Service -Name $P.XrayService -ErrorAction SilentlyContinue
+            if ($service) {
+                try {
+                    if ($service.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped -and
+                        $service.StartType -ne [System.ServiceProcess.ServiceStartMode]::Disabled) {
+                        Start-Service -InputObject $service -ErrorAction SilentlyContinue
+                        Write-ServiceLog 'xray-service-started-at-boot'
                     }
-                }
-                if (-not (Test-Path -LiteralPath $P.Pending)) {
-                    $pass = Invoke-InboxPublication -Package $P
-                    if ($pass.Ran) { Write-ServiceLog "apply-exit=$($pass.Code)" }
-                }
-                if ($lastLoop) { Write-ServiceLog 'supervisor-loop-recovered'; $lastLoop = $null }
-            } finally { $workLock.Dispose() }
+                } finally { $service.Dispose() }
+            }
         }
+
+        if (Test-InboxHasWork -Package $P) {
+            $pass = Invoke-ApplyEntry -Package $P -Arguments @()
+            Write-ServiceLog ('apply-exit=' + $pass.Code + $(if ($pass.Text) { '; ' + $pass.Text } else { '' }))
+        }
+
+        if ($clock.Elapsed.TotalSeconds -ge $nextHealth) {
+            $guard = Invoke-ApplyEntry -Package $P -Arguments @('-Guard')
+            $state = 'guard-exit=' + $guard.Code
+            if ($state -ne $lastHealth) {
+                Write-ServiceLog $state
+                $lastHealth = $state
+            }
+            $nextHealth = $clock.Elapsed.TotalSeconds + [double]$P.Supervisor.HealthIntervalSeconds
+        }
+        if ($lastLoop) { Write-ServiceLog 'supervisor-loop-recovered'; $lastLoop = '' }
     } catch {
         if (-not $lastLoop) { Write-ServiceLog 'supervisor-loop-error'; $lastLoop = 'error' }
     }

@@ -1,11 +1,16 @@
-# upgrade.ps1 - replace the installed code from a newer bundle.
+# upgrade.ps1 - replace the installed code from a newer bundle (v1.1).
 #
 #   upgrade.ps1 -Source DIR [-Prefix DIR] [-DryRun]
 #
-# Only code moves: the entry scripts, lib/, platform/, docs/, VERSION, the bundle
-# manifest and the configuration schema/example. state/, inbox/, logs/,
-# config/package.config.json, the device record and the installed binaries are
-# never touched.
+# Only code moves: the entry scripts (including apply.ps1), lib/ (including
+# lib/v11 and lib/jq), platform/, docs/, VERSION, the bundle manifest and the
+# configuration schema/example. state/, inbox/, logs/, config/package.config.json,
+# the device record and the installed binaries are never touched.
+# state\install-id is preserved and every rewritten manifest row keeps the
+# installation's own install id.
+#
+# A pending transaction, a leftover claim, or a frozen device refuses the
+# upgrade: code must not move under an unsettled transaction.
 #
 # The installed tree is copied to state\upgrade-backup\<token>\tree\ with
 # manifest.before and manifest.after, state\upgrade.json records the transaction
@@ -24,15 +29,31 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\paths.ps1')
 . (Join-Path $PSScriptRoot 'lib\acl.ps1')
+. (Join-Path $PSScriptRoot 'lib\v11\digest.ps1')
+. (Join-Path $PSScriptRoot 'lib\v11\lock.ps1')
+. (Join-Path $PSScriptRoot 'lib\v11\fileid.ps1')
+. (Join-Path $PSScriptRoot 'lib\v11\state.ps1')
 
 function Note([string]$Message) { [Console]::Error.WriteLine('upgrade: ' + $Message) }
 function Test-Replaceable([string]$Relative) {
-    if ($Relative -in @('VERSION', 'MANIFEST.json', 'install.ps1', 'upgrade.ps1', 'uninstall.ps1', 'status.ps1')) { return $true }
+    if ($Relative -in @('VERSION', 'MANIFEST.json', 'install.ps1', 'upgrade.ps1', 'uninstall.ps1', 'status.ps1', 'apply.ps1')) { return $true }
     if ($Relative.StartsWith('lib/', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     if ($Relative.StartsWith('platform/', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     if ($Relative.StartsWith('docs/', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($Relative.StartsWith('tests/', [StringComparison]::OrdinalIgnoreCase)) { return $true }
     if ($Relative -eq 'config/package.config.example.json' -or $Relative -eq 'config/package.config.schema.json') { return $true }
     return $false
+}
+function Get-Record([string]$Root, [string]$Relative, [string]$Owner, [string]$InstallId) {
+    $path = Join-Path $Root $Relative
+    return [ordered]@{
+        path        = $Relative
+        sha256      = (Get-FileSha256 -Path $path)
+        mode        = (Get-V11FileSddl $path)
+        install_id  = $InstallId
+        owner_class = $Owner
+        file_id     = (Get-V11FileId $path)
+    }
 }
 
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -50,9 +71,13 @@ $manifest = Read-BundleManifest -Root $sourceRoot
 Assert-Bundle -Root $sourceRoot -Manifest $manifest
 
 if (-not (Test-Path -LiteralPath $P.InstalledManifest -PathType Leaf)) { throw 'upgrade: the package is not installed here (no state\installed.manifest.json)' }
-if (Test-Path -LiteralPath $P.Pending) { throw 'upgrade: an apply transaction is pending; settle it before upgrading' }
-if (Test-Path -LiteralPath $P.Ready) { throw 'upgrade: the inbox holds a ready publication; let it be applied first' }
-if (Test-Path -LiteralPath $P.Attempted) { throw 'upgrade: an inbox attempt is in progress; wait for it to finish' }
+if (Test-Path -LiteralPath (Join-Path $P.State 'freeze') -PathType Leaf) { throw 'upgrade: the device is frozen; settle it before upgrading' }
+if (Test-Path -LiteralPath $P.Pending -PathType Leaf) { throw 'upgrade: an apply transaction is pending; settle it before upgrading' }
+if (Test-Path -LiteralPath (Join-Path $P.State 'claim.json') -PathType Leaf) { throw 'upgrade: a claim is in flight; let apply finish first' }
+
+$currentManifest = Read-JsonFile -Path $P.InstalledManifest
+$installId = Get-V11InstallId $P.State
+if (-not $installId) { throw 'upgrade: state\install-id is missing or corrupt' }
 
 $plan = @($manifest.Files.Keys | Where-Object { Test-Replaceable $_ } | Sort-Object)
 if ($plan.Count -eq 0) { throw 'upgrade: the source bundle contains no upgradeable files' }
@@ -73,8 +98,8 @@ if ($DryRun) {
 $installLock = Open-ProxyLock $P.InstallLock
 if (-not $installLock) { throw 'upgrade: another install or upgrade is running' }
 try {
-    $applyLock = Open-ProxyLock $P.ApplyLock
-    if (-not $applyLock) { throw 'upgrade: an apply transaction is running; retry after it finishes' }
+    $applyLock = Open-V11Lock -Path $P.ApplyLock
+    if ($null -eq $applyLock) { throw 'upgrade: an apply transaction is running; retry after it finishes' }
     $applyLock.Dispose()
 
     $token = [guid]::NewGuid().ToString('N')
@@ -96,10 +121,8 @@ try {
     $writeSet = {
         param([string]$Path, [string]$Version, [hashtable]$Files)
         $entries = foreach ($relative in @($Files.Keys | Sort-Object)) { @{ path = $relative; sha256 = [string]$Files[$relative] } }
-        Write-ProtectedFile -Path $Path -Text (@{ version = $Version; files = @($entries) } | ConvertTo-Json -Depth 6) -Acl $P.Acl
+        Write-ProtectedFile -Path $Path -Text (@{ version = $Version; install_id = $installId; files = @($entries) } | ConvertTo-Json -Depth 8) -Acl $P.Acl
     }
-    # manifest.before describes the tree that is being replaced, so it carries the
-    # installed version, not the incoming one.
     $oldVersion = Get-PackageVersion -PackageRoot $P.Root
     & $writeSet $beforePath $oldVersion $before
 
@@ -162,17 +185,45 @@ try {
             if ((Get-FileSha256 -Path $destination) -ne $manifest.Files[$relative]) { & $fail ('post-replacement verification failed: ' + $relative) }
         }
 
-        # Records the installed set: entries outside the replaced set stay, replaced
-        # entries come from the new bundle manifest.
-        $installed = @{}
-        $current = Read-JsonFile -Path $P.InstalledManifest
-        foreach ($entry in @($current.files)) {
+        # Package-owned code that the new bundle no longer ships (for example
+        # the v1.0 inbox/sample/reload modules) is removed only when its row
+        # proves ownership and identity. Operator files and anything that
+        # changed are kept and reported.
+        foreach ($entry in @($currentManifest.files)) {
             $relative = [string]$entry.path
-            if (-not (Test-Replaceable $relative)) { $installed[$relative] = [string]$entry.sha256 }
+            if ($manifest.Files.ContainsKey($relative)) { continue }
+            if (-not (Test-Replaceable $relative)) { continue }
+            if ([string]$entry.owner_class -cne 'package') { continue }
+            if ([string]$entry.install_id -cne $installId) { continue }
+            $path = Join-Path $P.Root ($relative.Replace('/', '\'))
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            if ((Get-FileSha256 -Path $path) -ne [string]$entry.sha256) { Note ('kept changed obsolete file: ' + $relative); continue }
+            $current = Get-V11FileId $path
+            if ($null -eq $current -or -not [string]$entry.file_id -or $current -cne [string]$entry.file_id) {
+                Note ('kept obsolete file with unknown identity: ' + $relative)
+                continue
+            }
+            try { [IO.File]::Delete($path); Note ('removed obsolete payload ' + $relative) }
+            catch { Note ('could not remove obsolete payload ' + $relative) }
         }
-        foreach ($relative in $plan) { $installed[$relative] = $manifest.Files[$relative] }
-        $entries = foreach ($relative in @($installed.Keys | Sort-Object)) { @{ path = $relative; sha256 = [string]$installed[$relative] } }
-        Write-ProtectedFile -Path $P.InstalledManifest -Text (@{ version = $manifest.Version; files = @($entries) } | ConvertTo-Json -Depth 6) -Acl $P.Acl
+
+        # The manifest keeps operator rows verbatim and replaces package
+        # rows only for the paths this upgrade rewrote. install-id never changes.
+        $installed = @{}
+        foreach ($entry in @($currentManifest.files)) {
+            $relative = [string]$entry.path
+            if (Test-Replaceable $relative) { continue }
+            $installed[$relative] = [ordered]@{
+                path = $relative; sha256 = [string]$entry.sha256; mode = [string]$entry.mode
+                install_id = [string]$entry.install_id; owner_class = [string]$entry.owner_class
+                file_id = [string]$entry.file_id
+            }
+        }
+        foreach ($relative in $plan) {
+            $installed[$relative] = Get-Record -Root $P.Root -Relative $relative -Owner 'package' -InstallId $installId
+        }
+        $entries = foreach ($relative in @($installed.Keys | Sort-Object)) { $installed[$relative] }
+        Write-ProtectedFile -Path $P.InstalledManifest -Text ([ordered]@{ version = $manifest.Version; install_id = $installId; files = @($entries) } | ConvertTo-Json -Depth 8) -Acl $P.Acl
 
         $after = @{}
         foreach ($relative in $plan) { $after[$relative] = $manifest.Files[$relative] }
@@ -184,10 +235,9 @@ try {
         & $fail $_.Exception.Message
     }
 
-    # The rendered WinSW definitions and the wrapper copies in paths.bin are
-    # derived from code plus configuration, so they are refreshed here rather than
-    # shipped as payload. A running service is never overwritten: its wrapper image
-    # is in use, so the note asks for a restart instead.
+    # Service definitions are derived from code plus configuration. The Xray
+    # service must keep pointing at the active generation, not at the configured
+    # live path, so Get-V11RunConfigPath decides.
     $rendered = @($P.SupervisorService, $P.XrayService)
     $template = Join-Path $P.Root 'platform\windows\service.xml.tmpl'
     $refreshed = @{}
@@ -207,21 +257,20 @@ try {
                         Set-ProtectedFile -Path $wrapper -Acl $P.Acl
                     }
                 }
-                if (Test-Path -LiteralPath $wrapper -PathType Leaf) { $refreshed[('bin/' + $service + '.exe')] = Get-FileSha256 -Path $wrapper }
+                if (Test-Path -LiteralPath $wrapper -PathType Leaf) { $refreshed[('bin/' + $service + '.exe')] = Get-Record -Root $P.Root -Relative ('bin/' + $service + '.exe') -Owner 'package' -InstallId $installId }
             }
             if (Test-Path -LiteralPath $template -PathType Leaf) {
                 $executable = if ($service -eq $P.SupervisorService) { $P.PowerShell } else { $P.Xray }
-                $argumentText = if ($service -eq $P.SupervisorService) { Get-SupervisorArgumentText $P } else { ConvertTo-ProxyArgv @('run', '-config', $P.Config) }
+                $argumentText = if ($service -eq $P.SupervisorService) { Get-SupervisorArgumentText $P } else { ConvertTo-ProxyArgv @('run', '-config', (Get-V11RunConfigPath -Package $P)) }
                 $description = if ($service -eq $P.SupervisorService) { $P.SupervisorDescription } else { $P.XrayDescription }
                 $assetDirectory = if ($service -eq $P.SupervisorService) { '' } else { $P.XrayAsset }
                 $xml = Get-ServiceDefinitionXml -Package $P -ServiceName $service -Description $description -Executable $executable -ArgumentText $argumentText -XrayAsset $assetDirectory
                 $path = Join-Path $P.Bin ($service + '.xml')
                 if ((-not (Test-Path -LiteralPath $path -PathType Leaf)) -or ([IO.File]::ReadAllText($path) -ne $xml)) {
-                    Write-AtomicFile -Path $path -Text $xml
-                    Set-ProtectedFile -Path $path -Acl $P.Acl
+                    if (-not (Write-V11TextAtomic -Path $path -Text $xml -Acl $P.Acl)) { throw ('cannot write ' + $path) }
                     Note ('re-rendered service definition ' + $service + '.xml; restart the service to apply it')
                 }
-                $refreshed[('bin/' + $service + '.xml')] = Get-FileSha256 -Path $path
+                $refreshed[('bin/' + $service + '.xml')] = Get-Record -Root $P.Root -Relative ('bin/' + $service + '.xml') -Owner 'package' -InstallId $installId
             }
         } catch { Note ('service definition for ' + $service + ' was not refreshed; run install.ps1 when convenient') }
     }
@@ -229,10 +278,10 @@ try {
         try {
             $current = Read-JsonFile -Path $P.InstalledManifest
             $entries = @{}
-            foreach ($entry in @($current.files)) { $entries[[string]$entry.path] = [string]$entry.sha256 }
-            foreach ($key in $refreshed.Keys) { $entries[$key] = [string]$refreshed[$key] }
-            $list = foreach ($key in @($entries.Keys | Sort-Object)) { @{ path = $key; sha256 = [string]$entries[$key] } }
-            Write-ProtectedFile -Path $P.InstalledManifest -Text (@{ version = (Get-PackageVersion -PackageRoot $P.Root); files = @($list) } | ConvertTo-Json -Depth 6) -Acl $P.Acl
+            foreach ($entry in @($current.files)) { $entries[[string]$entry.path] = $entry }
+            foreach ($key in $refreshed.Keys) { $entries[$key] = $refreshed[$key] }
+            $list = foreach ($key in @($entries.Keys | Sort-Object)) { $entries[$key] }
+            Write-ProtectedFile -Path $P.InstalledManifest -Text ([ordered]@{ version = (Get-PackageVersion -PackageRoot $P.Root); install_id = $installId; files = @($list) } | ConvertTo-Json -Depth 8) -Acl $P.Acl
         } catch { Note 'service definition records were not updated; install.ps1 recomputes them' }
     }
 

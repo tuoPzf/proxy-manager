@@ -1,8 +1,7 @@
 [Unit]
 Description=Apply a locally published proxy package inbox bundle
 After=network-online.target @XRAY_UNIT@
-ConditionPathExists=@INBOX_DIR@/.ready
-ConditionFileIsExecutable=@PREFIX@/core/apply.sh
+ConditionFileIsExecutable=@PREFIX@/core/apply-v11.sh
 
 [Service]
 Type=oneshot

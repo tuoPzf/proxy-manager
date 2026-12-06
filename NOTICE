@@ -1,0 +1,40 @@
+proxy-manager
+Copyright (C) 2026 proxy-manager contributors
+
+This repository's own source code (everything under src/, the build script,
+documentation and tests authored for this project) is free software: you can
+redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+details.  The full text is in LICENSE.
+
+The built packages also bundle third-party components. They are separate works
+under their own licenses and are not covered by this repository's GPL-3.0:
+
+  Component              Version            License
+  ---------------------  -----------------  ------------------------------
+  Xray-core              26.3.27            MPL-2.0
+  curl                   8.21.0 / 8.23.0    curl license (MIT-like)
+  jq                     1.7.1              MIT
+  WinSW                  2.12.0             MIT
+  GeoIP / GeoSite data   as shipped with    governed by the terms of their
+                         Xray-core release  upstream project and data source
+
+Full upstream license texts travel with the source in vendor/licenses/ and are
+copied into every built package under licenses/, together with a generated
+licenses/BOM.md that records component, version, source URL and SHA-256.
+
+Xray-core is licensed under the Mozilla Public License 2.0. Its source is
+available at https://github.com/XTLS/Xray-core. Modifications to Xray-core
+files, if any, remain under MPL-2.0.
+
+GeoIP (geoip.dat) and GeoSite (geosite.dat) data are distributed by the Xray
+project; their contents come from upstream geo data sources and are subject to
+those projects' terms. They are redistributed unmodified.
+
+Nothing in this NOTICE grants rights to any subscription, node, credential or
+configuration that is not part of this repository.

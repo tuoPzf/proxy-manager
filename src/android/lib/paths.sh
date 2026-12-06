@@ -5,8 +5,14 @@
 # keys in CONF_KEYS are read. It is parsed line by line; it is never sourced and
 # no value is evaluated as shell. A missing key, an unknown key, a duplicate key
 # or a value of the wrong kind stops the caller before anything is written.
-# SSHD_PORT is the single optional key: it may be absent or left empty, meaning
-# "read the Port line of SSHD_CONFIG". Every other key must be present.
+# SSHD_PORT is an optional key: it may be absent or left empty. GUARD_MANAGED_EVERY
+# and HEALTH_EXTERNAL_EVERY are optional in the same way: a configuration written
+# before they existed keeps parsing and gets their defaults (10 ticks, 300 s),
+# because a strict parser that rejected an older file would turn a package
+# upgrade into an outage. All the SSHD_* keys and SSHD_RETRY_SECONDS are retained
+# for configuration compatibility; this version does not supervise, start or
+# signal sshd, and the port value is only validated, never acted on. Every other
+# key must be present.
 #
 # Every path, port, mark, table, exemption and timing limit the package uses is
 # defined here. No platform script carries a default of its own.
@@ -18,9 +24,11 @@ SOCKS_PORT HTTP_PORT HEALTH_PORT TPROXY_PORT
 FW_MARK FW_TABLE FW_PRIORITY
 FW_CLEAR_MARK FW_SET_MARK FW_CONNMASK
 FW_ALIAS_SOCKS_PORT FW_ALIAS_HTTP_PORT FW_ALIAS_HEALTH_PORT
+FW_BASELINE_REQUIRED
 EXEMPT_UIDS EXEMPT_DESTS
 GUARD_TICK HEALTH_TIMEOUT APPLY_SETTLE_SECONDS SSHD_RETRY_SECONDS
-ATTEMPTED_ORPHAN_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END'
+ATTEMPTED_ORPHAN_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
+GUARD_MANAGED_EVERY HEALTH_EXTERNAL_EVERY'
 
 conf_keys() { printf '%s\n' $CONF_KEYS; }
 
@@ -101,8 +109,12 @@ conf_load() { # FILE
         case $cl_seen in *" $cl_key "*) die "duplicate configuration key: $cl_key" ;; esac
         cl_seen="$cl_seen$cl_key "
         # SSHD_PORT is optional: an explicitly empty value means "not set".
+        # The two sampling keys are optional too: an empty value keeps the
+        # default (see conf_defaults), so an old or hand-edited file stays valid.
         case $cl_key in
             SSHD_PORT) [ -n "$cl_val" ] || { SSHD_PORT=; continue; } ;;
+            GUARD_MANAGED_EVERY) [ -n "$cl_val" ] || { GUARD_MANAGED_EVERY=; continue; } ;;
+            HEALTH_EXTERNAL_EVERY) [ -n "$cl_val" ] || { HEALTH_EXTERNAL_EVERY=; continue; } ;;
         esac
         conf_clean_value "$cl_val" || die "invalid value for $cl_key (line $cl_lineno)"
         eval "$cl_key=\$CCV"
@@ -110,9 +122,23 @@ conf_load() { # FILE
     SSHD_PORT=${SSHD_PORT:-}
     CONF_FILE=$cl_file
     conf_normalize
+    conf_defaults
     conf_validate
     conf_derive
     return 0
+}
+
+# Defaults for the optional keys. They are applied after the file was read and
+# before validation, so a configuration that predates them (or leaves them
+# empty) is exactly as valid as one that sets them explicitly.
+conf_defaults() {
+    case ${GUARD_MANAGED_EVERY:-} in
+        '') GUARD_MANAGED_EVERY=10 ;;
+    esac
+    case ${HEALTH_EXTERNAL_EVERY:-} in
+        '') HEALTH_EXTERNAL_EVERY=300 ;;
+    esac
+    export GUARD_MANAGED_EVERY HEALTH_EXTERNAL_EVERY
 }
 
 conf_normalize() {
@@ -131,8 +157,11 @@ conf_normalize() {
 
 conf_require() {
     for cr_key in $CONF_KEYS; do
-        # Optional: absence means "read the Port line of SSHD_CONFIG".
+        # Optional: retained for compatibility, validated but not acted on.
         [ "$cr_key" != SSHD_PORT ] || continue
+        # Optional: defaulted by conf_defaults (old configurations lack them).
+        [ "$cr_key" != GUARD_MANAGED_EVERY ] || continue
+        [ "$cr_key" != HEALTH_EXTERNAL_EVERY ] || continue
         eval "cr_val=\${$cr_key:-}"
         [ -n "$cr_val" ] || die "missing required configuration key: $cr_key"
     done
@@ -217,8 +246,19 @@ conf_validate() {
     case $FW_CONNMASK in *[!0-9A-Fa-fx]*) die 'FW_CONNMASK must look like 0xMASK' ;; esac
     valid_uint "$FW_TABLE" 1 2147483647 || die 'FW_TABLE must be a positive integer'
     valid_uint "$FW_PRIORITY" 1 32765 || die 'FW_PRIORITY must be 1..32765'
+    case $FW_BASELINE_REQUIRED in
+        yes|no) ;;
+        *) die 'FW_BASELINE_REQUIRED must be yes or no' ;;
+    esac
     valid_uint "$GUARD_TICK" 5 86400 || die 'GUARD_TICK must be 5..86400'
     valid_uint "$HEALTH_TIMEOUT" 1 3600 || die 'HEALTH_TIMEOUT must be 1..3600'
+    # 1 = run the non-gating drift diagnostic on every tick (the old behaviour);
+    # 0 would mean "never", which the guard does not offer.
+    valid_uint "$GUARD_MANAGED_EVERY" 1 10000 ||
+        die 'GUARD_MANAGED_EVERY must be 1..10000'
+    # 0 = probe the external 204 on every tick (the old behaviour).
+    valid_uint "$HEALTH_EXTERNAL_EVERY" 0 86400 ||
+        die 'HEALTH_EXTERNAL_EVERY must be 0..86400'
     valid_uint "$APPLY_SETTLE_SECONDS" 0 600 || die 'APPLY_SETTLE_SECONDS must be 0..600'
     valid_uint "$SSHD_RETRY_SECONDS" 1 86400 || die 'SSHD_RETRY_SECONDS must be 1..86400'
     valid_uint "$ATTEMPTED_ORPHAN_SECONDS" 60 86400 || die 'ATTEMPTED_ORPHAN_SECONDS must be 60..86400'
@@ -246,17 +286,23 @@ conf_derive() {
     # are installed next to the binary, so the variable is derived here and
     # exported: apply (xray run -test) and reload (xray run) both inherit it.
     XRAY_LOCATION_ASSET=$XRAY_ASSET_DIR
-    XRAY_PIDFILE=$STATE/xray.pid
-    XRAY_STARTTIME_FILE=$STATE/xray.starttime
-    SSHD_PIDFILE=$STATE/sshd.pid
-    SSHD_STARTTIME=$STATE/sshd.starttime
-    SSHD_RETRY_FILE=$STATE/sshd.retry
     GUARD_LOG=$LOG_DIR/guard.log
     DEVICE_FILE=$PACKAGE_DIR/device-id
     INSTALLED_MANIFEST=$STATE/installed.manifest
     APPLIED_STATE=$STATE/applied.json
     PENDING_STATE=$STATE/pending.json
     RESULT_STATE=$STATE/last_result
+    # v1.1 stage B: the transaction engine owns these fixed package paths.
+    # CONFIG is the base config build.jq consumes; PARAMS_FILE is the platform
+    # params byte string; XRAY_SERVICE_STAT records the pid/starttime/config of
+    # the package Xray started for the active generation.
+    PLATFORM=android
+    PLATFORM_DIR=$PREFIX/platform/android
+    PARAMS_FILE=$STATE/params
+    SYNC_MODE_FILE=$STATE/sync-mode
+    XRAY_SERVICE_STAT=$STATE/xray.stat
+    XRAY_HOOKS=$PLATFORM_DIR/v11-hooks.sh
+    ADOPT_DIR=$STATE/adopt
 }
 
 conf_export() {
@@ -266,12 +312,14 @@ conf_export() {
     export FW_MARK FW_TABLE FW_PRIORITY
     export FW_CLEAR_MARK FW_SET_MARK FW_CONNMASK
     export FW_ALIAS_SOCKS_PORT FW_ALIAS_HTTP_PORT FW_ALIAS_HEALTH_PORT
+    export FW_BASELINE_REQUIRED
     export EXEMPT_UIDS EXEMPT_DESTS
     export GUARD_TICK HEALTH_TIMEOUT APPLY_SETTLE_SECONDS SSHD_RETRY_SECONDS
     export ATTEMPTED_ORPHAN_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
+    export GUARD_MANAGED_EVERY HEALTH_EXTERNAL_EVERY
     export PACKAGE_DIR STATE INBOX CONFIG BOOT_HOOK ANDROID_SH XRAY_ASSET_DIR XRAY_LOCATION_ASSET
-    export XRAY_PIDFILE XRAY_STARTTIME_FILE SSHD_PIDFILE SSHD_STARTTIME SSHD_RETRY_FILE
     export GUARD_LOG DEVICE_FILE INSTALLED_MANIFEST APPLIED_STATE PENDING_STATE RESULT_STATE
+    export PLATFORM PLATFORM_DIR PARAMS_FILE SYNC_MODE_FILE XRAY_SERVICE_STAT XRAY_HOOKS ADOPT_DIR
     export CONF_FILE
 }
 

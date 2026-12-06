@@ -14,6 +14,7 @@ import datetime
 import fcntl
 import hashlib
 import os
+import platform as platform_module
 import re
 import shutil
 import subprocess
@@ -63,6 +64,25 @@ class Failure(Exception):
         self.code = code
 
 
+def vendor_xray(config):
+    """The packaged Xray binary for this host's architecture.
+
+    Stage D injects ``vendor/``; before that the file is absent and the build
+    fails with one fixed code instead of silently using a system binary.
+    """
+    machine = platform_module.machine().lower()
+    if machine in ('x86_64', 'amd64'):
+        arch = 'amd64'
+    elif machine in ('aarch64', 'arm64'):
+        arch = 'arm64'
+    else:
+        raise Failure('missing-vendor-xray')
+    path = Path(config.install_root()) / 'vendor' / ('xray-' + arch)
+    if path.is_symlink() or not path.is_file() or not os.access(str(path), os.X_OK):
+        raise Failure('missing-vendor-xray')
+    return str(path)
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with open(path, 'rb') as stream:
@@ -98,6 +118,8 @@ class Build:
         self.env = dict(os.environ)
         self.env['JQ'] = self.jq
         self.env['LC_ALL'] = 'C'
+        self.xray = vendor_xray(config)
+        self.env['XRAY'] = self.xray
 
     # -- process helpers -------------------------------------------------
     def _run(self, cmd, stdout=None, in_path=None):
@@ -185,12 +207,6 @@ class Build:
             raise Failure('invalid-devices')
         if not self.validate_doc('rules', inbox / 'rules.json'):
             raise Failure('invalid-rules')
-        local = self._capture([self.jq, '-er',
-                               '[.devices[] | select(.id=="local" and .enabled != false)] '
-                               '| select(length==1) | .[0].id'],
-                              in_path=inbox / 'devices.json')
-        if local.returncode:
-            raise Failure('local-device-unavailable')
 
         sources_ndjson = self._stage / 'sources.ndjson'
         sources_ndjson.write_bytes(b'')
@@ -288,7 +304,7 @@ class Build:
             with open(directory / 'sample.err', 'wb') as err_stream:
                 proc = subprocess.Popen(
                     [self.shell, self.sample, '--inbox', str(directory / 'inbox'),
-                     '--device', 'local', '--out', str(directory / 'out'),
+                     '--out', str(directory / 'out'),
                      '--work', str(directory / 'work'), '--state', str(directory / 'state'),
                      '--run-id', 'batch-%d' % batch],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_stream,

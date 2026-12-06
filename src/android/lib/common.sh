@@ -2,6 +2,11 @@
 # Shared helpers for the Android package entry points (bin/*.sh and
 # platform/android/*.sh). Sourced only, never executed. It contains functions
 # only: every path, port and limit comes from lib/paths.sh.
+#
+# v1.1 stage B: the old runtime gates (durable pending marker, old transaction
+# directory, pause markers) are gone. The transaction engine decides what may
+# run; this file only holds file/identity helpers shared by install, uninstall,
+# upgrade and the platform hooks.
 
 umask 077
 
@@ -14,17 +19,130 @@ abs_dir() { # DIR -> absolute physical path
     (CDPATH= cd -P -- "$1" 2>/dev/null && pwd)
 }
 
+# Classify one path component without writing anything and without running any
+# external command: 0 when it exists, 1 when it is provably absent (the
+# still-to-be-created tail below the install root), 2 when that cannot be
+# decided. The object itself is tested with the shell builtins [ -e ] / [ -L ];
+# [ -L ] because a dangling link exists as a link. When both are false the
+# verdict comes from the parent chain alone: every ancestor that exists must be
+# a searchable directory ([ -d ] and [ -x ]), walked up to and including the
+# root. If they all are, the kernel would have found the name, so the name is
+# absent; a permission-denied parent, a component that is not a directory, or a
+# relative path is undeterminable and fails closed. No ls, no stderr parsing: a
+# path whose *name* contains "No such file" cannot influence the verdict.
+# The absolute-path test comes first, before any existence test: a relative
+# path is refused as undeterminable even when the process happens to have a
+# file, a directory or a link of that name in its working directory. Only an
+# absolute path can be classified, so the verdict never depends on the caller's
+# cwd.
+pm_path_state() { # PATH -> 0 exists | 1 absent | 2 undeterminable
+    case $1 in
+        /*) ;;
+        *) return 2 ;;
+    esac
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        return 0
+    fi
+    _rp_dir=${1%/*}
+    [ -n "$_rp_dir" ] || _rp_dir=/
+    while :; do
+        if [ -e "$_rp_dir" ] || [ -L "$_rp_dir" ]; then
+            [ -d "$_rp_dir" ] && [ -x "$_rp_dir" ] || return 2
+        fi
+        [ "$_rp_dir" = / ] && break
+        _rp_dir=${_rp_dir%/*}
+        [ -n "$_rp_dir" ] || _rp_dir=/
+    done
+    return 1
+}
+
+# Resolve an absolute path to its canonical form without writing anything: walk
+# the components left to right, collapse "//", "." and "..", and follow every
+# symlink component. A link is replaced *in place*: the components after it are
+# kept and resolved against the link target, so "/x/alias/data/adb" with
+# alias -> / resolves to /data/adb and not to /. A dangling link is followed
+# too (its target string is read, the missing tail is kept). Returns non-zero -
+# never the input - when a link target cannot be read, the hop budget is
+# exhausted, or a component cannot be inspected (a permission-denied parent or
+# a non-directory in the middle); the callers treat that as a refusal. Used to
+# compare a requested install root or gray prefix with the roots already in
+# play; nothing here creates a path.
+pm_resolve_path() { # ABS_PATH -> RESOLVED | non-zero
+    case $1 in /*) ;; *) return 1 ;; esac
+    _rp_out=
+    _rp_rest=$1
+    _rp_hops=0
+    while [ -n "$_rp_rest" ]; do
+        _rp_rest=${_rp_rest#/}
+        case $_rp_rest in
+            '') break ;;
+            */*) _rp_comp=${_rp_rest%%/*}; _rp_rest=${_rp_rest#*/} ;;
+            *) _rp_comp=$_rp_rest; _rp_rest= ;;
+        esac
+        case $_rp_comp in
+            ''|.) continue ;;
+            '..')
+                # "/a/.." is "/" and ".." at the root stays at the root.
+                _rp_out=${_rp_out%/*}
+                continue
+                ;;
+        esac
+        _rp_next=$_rp_out/$_rp_comp
+        if [ -L "$_rp_next" ]; then
+            _rp_hops=$((_rp_hops + 1))
+            [ "$_rp_hops" -le 40 ] || return 1
+            if [ -n "${BUSYBOX_BIN:-}" ] && [ -x "${BUSYBOX_BIN:-}" ]; then
+                _rp_tgt=$("$BUSYBOX_BIN" readlink -- "$_rp_next" 2>/dev/null) || return 1
+            else
+                _rp_tgt=$(readlink -- "$_rp_next" 2>/dev/null) || return 1
+            fi
+            [ -n "$_rp_tgt" ] || return 1
+            case $_rp_tgt in
+                /*) ;;
+                *) _rp_tgt=$_rp_out/$_rp_tgt ;;
+            esac
+            # Restart from the root with the target's components followed by
+            # the components that came after the link.
+            _rp_out=
+            if [ -n "$_rp_rest" ]; then
+                _rp_rest=$_rp_tgt/$_rp_rest
+            else
+                _rp_rest=$_rp_tgt
+            fi
+            continue
+        fi
+        # Real component or absent tail: keep it. Anything that exists but
+        # cannot be inspected is refused instead of being assumed absent.
+        if pm_path_state "$_rp_next"; then
+            _rp_state=0
+        else
+            _rp_state=$?
+        fi
+        [ "$_rp_state" -le 1 ] || return 1
+        _rp_out=$_rp_next
+    done
+    [ -n "$_rp_out" ] || _rp_out=/
+    printf '%s\n' "$_rp_out"
+    return 0
+}
+
 require_root() {
     [ "$(id -u)" = 0 ] || die 'this entry point requires root'
 }
 
-have_bin() { # PATH
+have_bin() { # PATH -- file published by this package; links are refused
     [ -n "$1" ] && [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ]
+}
+
+have_tool() { # PATH -- executable supplied by the system, symlinks allowed
+    [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ]
 }
 
 file_mode() { bb stat -c '%a' -- "$1" 2>/dev/null; }
 file_uid() { bb stat -c '%u' -- "$1" 2>/dev/null; }
+file_gid() { bb stat -c '%g' -- "$1" 2>/dev/null; }
 file_mode_uid() { bb stat -c '%a:%u' -- "$1" 2>/dev/null; }
+file_ident() { bb stat -c '%d:%i' -- "$1" 2>/dev/null; }
 sha256_of() { # PATH -> digest only
     s256=$(bb sha256sum < "$1" 2>/dev/null) || return 1
     printf '%s\n' "${s256%% *}"
@@ -116,7 +234,7 @@ manifest_extra_check() { # ROOT MANIFEST
     bb awk '{ if ($1 !~ /^#/) { sub(/^[^ ]+ [^ ]+ /, ""); print } }' "$mec_man" > "$mec_list" ||
         { bb rm -f -- "$mec_list"; die 'cannot read manifest'; }
     mec_bad=0
-    for mec_dir in bin lib core schema platform docs config; do
+    for mec_dir in bin lib core contract schema platform docs config; do
         [ -d "$mec_root/$mec_dir" ] || continue
         while IFS= read -r mec_file; do
             mec_rel=${mec_file#"$mec_root"/}
@@ -135,10 +253,56 @@ EOF
     [ "$mec_bad" = 0 ] || die 'payload contains files the manifest does not list'
 }
 
-manifest_write_entry() { # OUT PATH
+manifest_write_entry() { # OUT PATH -- "sha mode path" (upgrade backups)
     mwe_sum=$(sha256_of "$2") || return 1
     mwe_mode=$(file_mode "$2") || return 1
     printf '%s %s %s\n' "$mwe_sum" "$mwe_mode" "$2" >> "$1"
+}
+
+# One installed-manifest row: "sha mode path install_id owner_class dev:ino".
+# Prints "sha mode install_id owner_class dev:ino" (path omitted) for PATH.
+manifest_entry() { # MANIFEST PATH
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    _me_ent=$(bb awk -v p="$2" '$3==p {print $1" "$2" "$4" "$5" "$6; exit}' "$1" 2>/dev/null) || return 1
+    [ -n "$_me_ent" ] || return 1
+    printf '%s\n' "$_me_ent"
+}
+
+# True when the manifest row for PATH names this install id and the object on
+# disk is still the same bytes, mode and inode. Sets MANIFEST_OWNER.
+manifest_record_matches() { # MANIFEST PATH INSTALL_ID
+    _mio_m=$1 _mio_p=$2 _mio_iid=$3
+    MANIFEST_OWNER=
+    _mio_ent=$(manifest_entry "$_mio_m" "$_mio_p") || return 1
+    _mio_sha=${_mio_ent%% *}; _mio_rest=${_mio_ent#* }
+    _mio_mode=${_mio_rest%% *}; _mio_rest=${_mio_rest#* }
+    _mio_id=${_mio_rest%% *}; _mio_rest=${_mio_rest#* }
+    _mio_owner=${_mio_rest%% *}
+    _mio_ident=${_mio_rest#* }
+    [ "$_mio_id" = "$_mio_iid" ] || return 1
+    regular "$_mio_p" || return 1
+    [ "$(sha256_of "$_mio_p")" = "$_mio_sha" ] || return 1
+    [ "$(file_mode "$_mio_p")" = "$_mio_mode" ] || return 1
+    [ -n "$_mio_ident" ] || return 1
+    [ "$(file_ident "$_mio_p")" = "$_mio_ident" ] || return 1
+    MANIFEST_OWNER=$_mio_owner
+    return 0
+}
+
+manifest_is_ours() { # MANIFEST PATH INSTALL_ID
+    manifest_record_matches "$1" "$2" "$3" || return 1
+    [ "$MANIFEST_OWNER" = package ]
+}
+
+# Copy an operator object aside before adopting it. Prints the backup path.
+adopt_backup() { # SOURCE NAME
+    _ab_ts=$(bb date -u +%Y%m%dT%H%M%SZ) || return 1
+    _ab_dir=$(bb mktemp -d "$ADOPT_DIR/$_ab_ts.XXXXXXXX") || return 1
+    bb chmod 700 -- "$_ab_dir" || return 1
+    _ab_dst=$_ab_dir/$2
+    bb cp -p -- "$1" "$_ab_dst" || return 1
+    [ "$(sha256_of "$_ab_dst")" = "$(sha256_of "$1")" ] || return 1
+    printf '%s\n' "$_ab_dst"
 }
 
 # --- process identity -------------------------------------------------------
@@ -161,185 +325,4 @@ boot_id() {
     bi_boot=$(bb sed -n '1{s/[^0-9a-fA-F-]//g;p;}' /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
     case $bi_boot in ''|*[!0-9a-fA-F-]*) return 1 ;; esac
     printf '%s\n' "$bi_boot"
-}
-
-# --- runtime gates ----------------------------------------------------------
-
-# A durable migration marker means a legacy transition is unfinished; the
-# package runtime must not touch the data plane until the operator settles it
-# with platform/android/legacy/migrate.sh.
-migration_pending() {
-    [ -e "$STATE/migration.json" ] || [ -L "$STATE/migration.json" ]
-}
-
-legacy_transaction_pending() {
-    [ -e "$PHONE_ROOT/pool/state/transaction-dir" ] || [ -L "$PHONE_ROOT/pool/state/transaction-dir" ]
-}
-
-runtime_allowed() {
-    regular "$STATE/package-owned" && absent "$PHONE_ROOT/paused" &&
-        absent "$PHONE_ROOT/proxy-paused" && ! migration_pending && ! legacy_transaction_pending
-}
-
-apply_allowed() {
-    runtime_allowed && absent "$PHONE_ROOT/refresh-paused" && absent "$PHONE_ROOT/refresh-disabled"
-}
-
-boot_registered() { regular "$BOOT_HOOK"; }
-
-# --- listeners --------------------------------------------------------------
-
-# True when one of the ports still owns a local socket in an ss listing.
-sockets_busy() { # SS-OUTPUT "PORT PORT ..."
-    printf '%s\n' "$1" | bb awk -v list="$2" '
-      NF >= 4 {n=split($4,x,":"); m=split(list,want," ");
-        for (i=1;i<=m;i++) if (x[n]==want[i]) found=1}
-      END {exit found?1:0}'
-}
-
-ports_clear() {
-    ss_bin=$SYSTEM_BIN/ss
-    pc_tcp=$(bb timeout -k 1 2 "$ss_bin" -ltn 2>/dev/null) || return 1
-    sockets_busy "$pc_tcp" "$SOCKS_PORT $HTTP_PORT $HEALTH_PORT $TPROXY_PORT" || return 1
-    pc_udp=$(bb timeout -k 1 2 "$ss_bin" -lun 2>/dev/null) || return 1
-    sockets_busy "$pc_udp" "$SOCKS_PORT $TPROXY_PORT"
-}
-
-# Prints the port when this configuration declares an inbound on it that also
-# binds udp.
-config_udp_port() { # PORT [CONFIG]
-    cu_cfg=${2:-$CONFIG}
-    regular "$cu_cfg" || return 1
-    "$JQ_BIN" -er --argjson p "$1" '
-        [.inbounds[]? | objects | select(.port == $p)
-         | select((.settings.udp? == true) or
-                  (([.network?, .settings.network?] | map(tostring) | join(",")) | test("udp")))]
-        | select(length > 0) | $p' "$cu_cfg" >/dev/null 2>&1
-}
-
-listeners_ready() { # PID:START
-    lr_p=${1%%:*}
-    sockets=$(bb timeout -k 1 2 "$SYSTEM_BIN/ss" -ltnp 2>/dev/null) || return 1
-    printf '%s\n' "$sockets" | bb awk -v pid="pid=$lr_p," -v a="127.0.0.1:$SOCKS_PORT" -v b="127.0.0.1:$HEALTH_PORT" '
-        $1=="LISTEN" && index($0,pid) { if ($4==a) x=1; if ($4==b) y=1 }
-        END { exit !(x && y) }' || return 1
-    lu_udp=
-    for lu_port in "$SOCKS_PORT" "$TPROXY_PORT"; do
-        config_udp_port "$lu_port" || continue
-        [ -n "$lu_udp" ] || lu_udp=$(bb timeout -k 1 2 "$SYSTEM_BIN/ss" -lunp 2>/dev/null) || return 1
-        printf '%s\n' "$lu_udp" | bb awk -v pid="pid=$lr_p," -v want=":$lu_port" '
-            index($0,pid) { n=split($4,x,":"); if (":" x[n]==want) f=1 }
-            END { exit f?0:1 }' || return 1
-    done
-    exit 0
-}
-
-health_listener() {
-    "$JQ_BIN" -er '[.inbounds[]|select(.tag=="pm-health-socks" or .port==$p)]|select(length==1)|.[0]
-        | select(.tag=="pm-health-socks" and .listen=="127.0.0.1" and .protocol=="socks" and
-                 .port==$p and .settings.auth=="noauth" and .settings.udp==false)|.port' \
-        --argjson p "$HEALTH_PORT" "$CONFIG" >/dev/null 2>&1
-}
-
-# --- Xray process identity --------------------------------------------------
-
-xray_identity() (
-    p=$(proc_pid "$XRAY_PIDFILE") || exit 1
-    regular "$XRAY_STARTTIME_FILE" || exit 1
-    recorded=$(bb cat "$XRAY_STARTTIME_FILE") || exit 1
-    case $recorded in ''|*[!0-9]*) exit 1 ;; esac
-    s=$(proc_start "$p") && [ -n "$s" ] || exit 1
-    [ "$s" = "$recorded" ] || exit 1
-    [ "$(bb readlink "/proc/$p/exe" 2>/dev/null)" = "$XRAY_BIN" ] || exit 1
-    printf '%s\0run\0-config\0%s\0' "$XRAY_BIN" "$CONFIG" |
-        bb cmp -s - "/proc/$p/cmdline" || exit 1
-    [ "$(proc_start "$p")" = "$s" ] && [ "$(proc_pid "$XRAY_PIDFILE")" = "$p" ] &&
-        [ "$(bb cat "$XRAY_STARTTIME_FILE")" = "$s" ] || exit 1
-    printf '%s:%s\n' "$p" "$s"
-)
-
-probe_cmdline_config() {
-    bb tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null | bb awk '
-        { a[NR]=$0 }
-        END {
-            if (NR != 4 || a[2] != "run" || a[3] != "-config" || a[4] == "") exit 1
-            print a[4]
-        }'
-}
-
-probe_identity() (
-    p=$1
-    [ "$(bb stat -c '%u' "/proc/$p" 2>/dev/null)" = "$(id -u)" ] || exit 1
-    exe=$(bb readlink "/proc/$p/exe" 2>/dev/null) || exit 1
-    [ "${exe##*/}" = xray ] || exit 1
-    private_dir "$STATE/probe-work" || exit 1
-    for run in "$STATE"/probe-work/* "$STATE"/probe-work/.[!.]* "$STATE"/probe-work/..?*; do
-        private_dir "$run" || continue
-        [ "$(proc_pid "$run/probe.pid" 2>/dev/null)" = "$p" ] || continue
-        regular "$run/probe.starttime" && regular "$run/probe.config" || continue
-        start=$(bb cat "$run/probe.starttime") || continue
-        case $start in ''|*[!0-9]*) continue ;; esac
-        [ "$(proc_start "$p")" = "$start" ] || continue
-        config=$(bb cat "$run/probe.config") || continue
-        case $config in "$run"/*) ;; *) continue ;; esac
-        regular "$config" || continue
-        [ "$(bb readlink -f "$config" 2>/dev/null)" = "$config" ] || continue
-        [ "$(bb stat -c '%u' "$config" 2>/dev/null)" = "$(id -u)" ] || continue
-        printf '%s\0run\0-config\0%s\0' "$XRAY_BIN" "$config" |
-            bb cmp -s - "/proc/$p/cmdline" || continue
-        [ "$(proc_start "$p")" = "$start" ] &&
-            [ "$(proc_pid "$run/probe.pid" 2>/dev/null)" = "$p" ] &&
-            [ "$(bb cat "$run/probe.starttime")" = "$start" ] &&
-            [ "$(bb cat "$run/probe.config")" = "$config" ] || continue
-        exit 0
-    done
-    config=$(probe_cmdline_config "$p") || exit 1
-    case $config in "$STATE"/probe-work/?*) ;; *) exit 1 ;; esac
-    regular "$config" || exit 1
-    [ "$(bb readlink -f "$config" 2>/dev/null)" = "$config" ] || exit 1
-    [ "$(bb stat -c '%u' "$config" 2>/dev/null)" = 0 ] || exit 1
-    [ "$exe" = "$XRAY_BIN" ] || exit 1
-    printf '%s\0run\0-config\0%s\0' "$XRAY_BIN" "$config" |
-        bb cmp -s - "/proc/$p/cmdline" || exit 1
-    [ "$(bb readlink "/proc/$p/exe" 2>/dev/null)" = "$XRAY_BIN" ] || exit 1
-    exit 0
-)
-
-xray_conflicts_clear() (
-    owned=$(xray_identity 2>/dev/null) || owned=
-    for d in /proc/[0-9]*; do
-        p=${d##*/}
-        [ -d "$d" ] || continue
-        [ -r "$d/cmdline" ] || continue
-        cmd=$(bb tr '\000' ' ' < "$d/cmdline" 2>/dev/null) || continue
-        [ -n "$cmd" ] || continue
-        exe=$(bb readlink "$d/exe" 2>/dev/null) || continue
-        comm=$(bb cat "$d/comm" 2>/dev/null) || continue
-        case "${exe##*/}:$comm" in *xray*)
-            { [ -n "$owned" ] && [ "${owned%%:*}" = "$p" ] &&
-                [ "$(xray_identity 2>/dev/null)" = "$owned" ]; } || probe_identity "$p" || exit 1 ;;
-        esac
-    done
-)
-
-xray_start() {
-    # paths.sh already exports XRAY_LOCATION_ASSET; set it once more here so a
-    # caller that pruned its environment still points Xray at the geo assets.
-    XRAY_LOCATION_ASSET=$XRAY_ASSET_DIR; export XRAY_LOCATION_ASSET
-    "$BUSYBOX_BIN" setsid "$XRAY_BIN" run -config "$CONFIG" </dev/null >>"$GUARD_LOG" 2>&1 8>&- &
-    pid=$!
-    n=0; start=
-    while [ "$n" -lt 10 ]; do
-        start=$(proc_start "$pid") || start=
-        if [ -n "$start" ] && [ "$(bb readlink "/proc/$pid/exe" 2>/dev/null)" = "$XRAY_BIN" ] &&
-            printf '%s\0run\0-config\0%s\0' "$XRAY_BIN" "$CONFIG" | bb cmp -s - "/proc/$pid/cmdline"; then break; fi
-        bb sleep 1; n=$((n+1))
-    done
-    if [ "$n" -ge 10 ] || [ "$(proc_start "$pid")" != "$start" ]; then
-        kill -TERM "$pid" 2>/dev/null || true
-        return 1
-    fi
-    printf '%s\n' "$start" > "$XRAY_STARTTIME_FILE" || return 1
-    printf '%s\n' "$pid" > "$XRAY_PIDFILE" || return 1
-    xray_identity >/dev/null
 }

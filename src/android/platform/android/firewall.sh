@@ -2,15 +2,23 @@
 # Android transparent data plane owned by this package.
 #
 # This script builds the capture plane itself so a freshly installed device does
-# not depend on a legacy module for it. It manages only:
+# not depend on another module for it. It manages only:
 #   * nat PH_BG_NAT (loopback alias redirects) plus its OUTPUT jump, v4 only
 #   * mangle PH_BG_OUT / PH_BG_PRE plus their OUTPUT / PREROUTING jumps (v4, v6)
 #   * the configured ip rule (fwmark -> table) and the table's
 #     `local default dev lo` route, per family
 #   * the v4 lo route_localnet and accept_local sysctls, recorded before the
 #     first change and restored by remove
+#
+# `apply` also records what the plane looked like once it was complete:
+# state/firewall-plane-baseline.json (a read-only capture by
+# platform/android/firewall-baseline.sh) and the marker state/firewall-plane
+# with its digest. The guard tick classifies later drift against that capture
+# and repairs only differences inside the chains this package builds; without
+# the capture (or with a marker whose digests do not match) it treats the plane
+# as unprovable and leaves it alone.
 # It never flushes or edits any other chain and never touches another table.
-# A PH_BG_* chain that already exists (for example a legacy plane) is the same
+# A PH_BG_* chain that already exists (for example a plane built by another tool) is the same
 # plane: once this package attaches it, keeping and removing that plane is this
 # package's job. A shared name is not evidence by itself, so remove only touches
 # the shared names while state/firewall-plane records that we built the plane;
@@ -73,6 +81,8 @@ V6_FILE=$STATE/firewall-v6
 RL_FILE=$STATE/firewall-route-localnet.orig
 AL_FILE=$STATE/firewall-accept-local.orig
 PLANE_FILE=$STATE/firewall-plane
+PLANE_REF=$STATE/firewall-plane-baseline.json
+TAKEOVER_FILE=$STATE/firewall-baseline.json
 FW_LOCK=$STATE/firewall.lock.d
 
 RL_KEY=net.ipv4.conf.lo.route_localnet
@@ -449,10 +459,62 @@ write_v6_state() { # on|off|off:REASON
 # Evidence that this package built the plane. It is written only after a
 # successful IPv4 build and removed only after a successful remove; without it
 # remove treats every PH_BG_* name, the configured ip rule and table as foreign.
+# The marker is also the guard's proof that the plane is ours *and* which state
+# it was built as: the digest of the post-build capture, the digest of the
+# managed chains recorded there, and the digest of the pre-install takeover
+# baseline the build was authorised by. A build whose capture fails still gets
+# a marker (so remove keeps working) but no digests, and the guard then refuses
+# to repair instead of guessing.
+file_sha256() { # PATH -> digest | empty
+    fh_v=$(bb sha256sum -- "$1" 2>/dev/null) || return 0
+    printf '%s\n' "${fh_v%% *}"
+}
+
+plane_reference() { # DEST
+    pr_tool=$root/platform/android/firewall-baseline.sh
+    pr_conf=$root/config/android.conf
+    [ -f "$pr_tool" ] && [ ! -L "$pr_tool" ] || return 1
+    [ -f "$pr_conf" ] && [ ! -L "$pr_conf" ] || return 1
+    bb sh "$pr_tool" --config "$pr_conf" capture "$1" >/dev/null 2>&1 || return 1
+    regular "$1" || return 1
+    bb chmod 600 -- "$1" || return 1
+    return 0
+}
+
+# Summary of the chains this package builds, as the capture saw them: evidence
+# that the marker belongs to a finished build rather than to a run that stopped
+# halfway. The digest is produced by the baseline tool's --managed-digest so the
+# build and the hooks that recompute it share exactly one definition of "the
+# managed chains"; a build that cannot read the capture records no digest, and
+# the guard then refuses to repair.
+managed_chains_digest() { # REFERENCE
+    [ -f "$1" ] || return 0
+    mcd_tool=$root/platform/android/firewall-baseline.sh
+    [ -f "$mcd_tool" ] && [ ! -L "$mcd_tool" ] || return 0
+    bb sh "$mcd_tool" --config "$root/config/android.conf" \
+        --managed-digest "$1" 2>/dev/null || :
+    return 0
+}
+
 write_plane_state() {
+    wp_ref_sha=
+    wp_chain_sha=
+    wp_base_sha=
+    if plane_reference "$PLANE_REF"; then
+        wp_ref_sha=$(file_sha256 "$PLANE_REF")
+        wp_chain_sha=$(managed_chains_digest "$PLANE_REF")
+    else
+        bb rm -f -- "$PLANE_REF" 2>/dev/null || :
+        fw_note 'could not capture the built plane; the guard will not repair it'
+        fw_record 'plane-reference-failed'
+    fi
+    if regular "$TAKEOVER_FILE"; then
+        wp_base_sha=$(file_sha256 "$TAKEOVER_FILE")
+    fi
     wp_tmp=$(bb mktemp "$STATE/.plane.XXXXXXXX") || return 1
-    if ! printf 'schema=1\nplane=%s\nbuilt=%s\n' "$OUT_CHAIN" \
-            "$(bb date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$wp_tmp" ||
+    if ! printf 'schema=2\nplane=%s\nbuilt=%s\nbaseline_sha256=%s\nplane_sha256=%s\nchains_sha256=%s\n' \
+            "$OUT_CHAIN" "$(bb date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+            "$wp_base_sha" "$wp_ref_sha" "$wp_chain_sha" > "$wp_tmp" ||
        ! bb chmod 600 "$wp_tmp" || ! bb mv -fT -- "$wp_tmp" "$PLANE_FILE"; then
         bb rm -f -- "$wp_tmp"; return 1
     fi
@@ -480,7 +542,6 @@ do_apply() {
         fw_note 'IPv4 data plane failed; sequence left detached (traffic direct)'
         return 1
     fi
-    write_plane_state || fw_note 'could not record the plane marker'
     if apply_family 6; then
         write_v6_state on || fw_note 'could not record IPv6 state'
     else
@@ -497,53 +558,439 @@ do_apply() {
                 fw_record 'ipv6-transient' ;;
         esac
     fi
+    # Last: the marker carries the digest of the plane as it now is, so it has
+    # to be taken after every family this run attached. A failed capture leaves
+    # the marker without digests (the guard then refuses to repair) instead of
+    # recording a plane nobody measured.
+    write_plane_state || fw_note 'could not record the plane marker'
     return 0
 }
 
 # --- status -----------------------------------------------------------------
+#
+# `-C` per managed rule used to be the only way to ask "is this rule still
+# there": ~88 execs per tick on a built plane, and every exec costs a loader
+# run and a read of the tool's pages. One `-S -t TABLE` dump answers the same
+# question for every rule of that table at once, so the tick now spawns the
+# tools O(tables) instead of O(rules) and does the comparison in one awk
+# process. The matcher below reproduces `-C`'s judgement for the rules this
+# script builds: presence of the chain, and one rule whose tokens (after the
+# canonicalisations iptables applies, e.g. a bare address becoming /32 and a
+# full mark mask being dropped) are identical. A rule that is absent, moved to
+# another chain, or changed in any field does not match, and the result stays
+# fail-closed.
 
 DRIFT=
-# One check per managed rule; the first miss names the drift.
-ck_mg() { ck_d=$1; shift; i_mangle -C "$@" >/dev/null 2>&1 || { DRIFT=$ck_d; return 1; }; }
-ck_nat() { ck_d=$1; shift; i_nat -C "$@" >/dev/null 2>&1 || { DRIFT=$ck_d; return 1; }; }
+
+# The comparison program: first section is the `-A`/`-N`/`-P` dump, then a line
+# `@@RULES`, then one `drift|chain|arg...` line per expected rule. It prints the
+# first expected rule that is not present in its chain and exits 1, or exits 0
+# when all of them are. Chain presence comes from the dump's `-N`/`-P` lines, so
+# a missing chain is a miss for every rule that lives in it.
+FW_CHECK_AWK='
+function hexnorm(t,   p, n, out) {
+    if (t !~ /^0[xX]/) return t
+    n = split(t, p, "/")
+    out = tolower(p[1])
+    if (n > 1 && tolower(p[2]) != "0xffffffff") out = out "/" tolower(p[2])
+    return out
+}
+function hexstrip(g) {
+    sub(/^0+/, "", g)
+    if (g == "") g = "0"
+    return tolower(g)
+}
+function pow2(k,   v) {
+    v = 1
+    while (k > 0) { v = v * 2; k-- }
+    return v
+}
+function hexval(h,   i, c, v) {
+    v = 0
+    h = tolower(h)
+    for (i = 1; i <= length(h); i++) {
+        c = index("0123456789abcdef", substr(h, i, 1)) - 1
+        v = v * 16 + c
+    }
+    return v
+}
+# `-C` compares masked addresses, not the host bits as written: 10.1.2.3/8 and
+# 10.0.0.0/8 are the same rule. Canonicalise both sides to the same network
+# address so a configured host-bit prefix still matches the kernel form.
+function ip4canon(a, pfx,   o, i, v, block) {
+    split(a, o, ".")
+    v = o[1] * 16777216 + o[2] * 65536 + o[3] * 256 + o[4]
+    pfx = pfx + 0
+    if (pfx < 32) {
+        block = pow2(32 - pfx)
+        v = v - (v % block)
+    }
+    return int(v / 16777216) "." int((v % 16777216) / 65536) "." \
+        int((v % 65536) / 256) "." (v % 256) "/" pfx
+}
+function ip6canon(s, pfx,   pos, left, right, lg, rg, i, g, n, full, rem, \
+                  mask, best, blen, cur, clen, out, l, r) {
+    pos = index(s, "::")
+    if (pos > 0) {
+        left = substr(s, 1, pos - 1)
+        right = substr(s, pos + 2)
+    } else {
+        left = s
+        right = ""
+    }
+    for (i = 1; i <= 8; i++) n[i] = 0
+    lg = 0
+    if (left != "") lg = split(left, L, ":")
+    for (i = 1; i <= lg; i++) n[i] = hexval(L[i])
+    rg = 0
+    if (right != "") rg = split(right, R, ":")
+    for (i = 1; i <= rg; i++) n[8 - rg + i] = hexval(R[i])
+    pfx = pfx + 0
+    full = int(pfx / 16)
+    rem = pfx % 16
+    if (rem == 0) {
+        for (i = full + 1; i <= 8; i++) n[i] = 0
+    } else {
+        for (i = full + 2; i <= 8; i++) n[i] = 0
+        mask = pow2(16 - rem)
+        n[full + 1] = n[full + 1] - (n[full + 1] % mask)
+    }
+    best = 0; blen = 0; cur = 0; clen = 0
+    for (i = 1; i <= 8; i++) {
+        g[i] = sprintf("%x", n[i])
+        if (n[i] == 0) {
+            if (clen == 0) cur = i
+            clen++
+            if (clen > blen) { blen = clen; best = cur }
+        } else {
+            clen = 0
+        }
+    }
+    if (blen < 2) {
+        out = g[1]
+        for (i = 2; i <= 8; i++) out = out ":" g[i]
+        return out "/" pfx
+    }
+    l = ""
+    for (i = 1; i < best; i++) l = l (i == 1 ? "" : ":") g[i]
+    r = ""
+    for (i = best + blen; i <= 8; i++) r = r (i == best + blen ? "" : ":") g[i]
+    if (l == "" && r == "") out = "::"
+    else if (l == "") out = "::" r
+    else if (r == "") out = l "::"
+    else out = l "::" r
+    return out "/" pfx
+}
+function normaddr(a,   n, p, pfx) {
+    n = split(a, p, "/")
+    if (n > 1) pfx = p[2] + 0
+    else if (index(p[1], ":") > 0) pfx = 128
+    else pfx = 32
+    if (index(p[1], ":") > 0) return ip6canon(p[1], pfx)
+    return ip4canon(p[1], pfx)
+}
+function tokenize(s, out,   n, i, c, cur, q, esc, started) {
+    n = 0; cur = ""; q = 0; esc = 0; started = 0
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (esc) { cur = cur c; esc = 0; started = 1 }
+        else if (c == "\\") { esc = 1; started = 1 }
+        else if (q) { if (c == "\"") q = 0; else { cur = cur c; started = 1 } }
+        else if (c == "\"") { q = 1; started = 1 }
+        else if (c == " " || c == "\t") {
+            if (started) { out[++n] = cur; cur = ""; started = 0 }
+        } else { cur = cur c; started = 1 }
+    }
+    if (started) out[++n] = cur
+    return n
+}
+function normlist(T, n, O,   i) {
+    for (i = 1; i <= n; i++) {
+        if (i > 1 && (T[i-1] == "-d" || T[i-1] == "-s")) O[i] = normaddr(T[i])
+        else O[i] = hexnorm(T[i])
+    }
+}
+function same(A, an, B, bn,   i) {
+    if (an != bn) return 0
+    for (i = 1; i <= an; i++) if (A[i] != B[i]) return 0
+    return 1
+}
+BEGIN { sec = 0; dn = 0; en = 0 }
+{
+    if ($0 == "@@RULES") { sec = 1; next }
+    if (sec == 0) { dn++; dump[dn] = $0 }
+    else if (length($0) > 0) { en++; expl[en] = $0 }
+}
+END {
+    for (i = 1; i <= dn; i++) {
+        line = dump[i]
+        if (line ~ /^-[PN] /) {
+            split(line, f, " ")
+            present[f[2]] = 1
+        }
+    }
+    for (e = 1; e <= en; e++) {
+        n = split(expl[e], p, "|")
+        drift = p[1]; chain = p[2]
+        if (!present[chain]) { print drift; exit 1 }
+        etc = 0
+        for (j = 3; j <= n; j++) etok[++etc] = p[j]
+        normlist(etok, etc, E)
+        found = 0
+        for (i = 1; i <= dn; i++) {
+            line = dump[i]
+            if (line !~ /^-A /) continue
+            t = substr(line, 4)
+            sp = index(t, " ")
+            if (sp == 0) { c = t; rest = "" }
+            else { c = substr(t, 1, sp - 1); rest = substr(t, sp + 1) }
+            if (c != chain) continue
+            tc = tokenize(rest, T)
+            normlist(T, tc, D)
+            if (same(E, etc, D, tc)) { found = 1; break }
+        }
+        if (!found) { print drift; exit 1 }
+    }
+    exit 0
+}
+'
+
+# One dump per family/table for the lifetime of this process. A second caller
+# (`v6_present` followed by `check_family 6`) reuses the bytes instead of
+# spawning the tool again. TD_RC is 0 only for a successful read.
+D4M_SEEN=0; D4N_SEEN=0; D6M_SEEN=0
+table_dump() { # 4|6 TABLE
+    TD_RC=1
+    TD_DUMP=
+    case $1-$2 in
+        4-mangle)
+            if [ "$D4M_SEEN" = 0 ]; then
+                D4M_SEEN=1
+                if D4M_DUMP=$("$IPT" -w 2 -t mangle -S 2>/dev/null); then
+                    D4M_RC=0
+                else
+                    D4M_RC=1
+                fi
+            fi
+            TD_DUMP=$D4M_DUMP; TD_RC=$D4M_RC ;;
+        4-nat)
+            if [ "$D4N_SEEN" = 0 ]; then
+                D4N_SEEN=1
+                if D4N_DUMP=$("$IPT" -w 2 -t nat -S 2>/dev/null); then
+                    D4N_RC=0
+                else
+                    D4N_RC=1
+                fi
+            fi
+            TD_DUMP=$D4N_DUMP; TD_RC=$D4N_RC ;;
+        6-mangle)
+            if [ "$D6M_SEEN" = 0 ]; then
+                D6M_SEEN=1
+                if D6M_DUMP=$("$IP6T" -w 2 -t mangle -S 2>/dev/null); then
+                    D6M_RC=0
+                else
+                    D6M_RC=1
+                fi
+            fi
+            TD_DUMP=$D6M_DUMP; TD_RC=$D6M_RC ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+# Expectations are accumulated as `drift|chain|arg...` lines in the same order
+# the old per-rule checks ran, so the reported drift item is unchanged.
+cr_rule() { # DRIFT CHAIN ARG...
+    cr_d=$1; cr_c=$2
+    shift 2
+    cr_l=$cr_d'|'$cr_c
+    for cr_x in "$@"; do cr_l=$cr_l'|'$cr_x; done
+    EXPECT=$EXPECT$cr_l'
+'
+}
+
+# --- verdict cache ----------------------------------------------------------
+# A table dump that hashes to what was judged within the last 30 s (with the
+# same expectation signature) gets its verdict reused, so an unchanged tick
+# does not repeat the in-process comparison. The dump itself is always re-read:
+# a changed table is detected immediately, and a failed dump or cache write
+# falls back to the live comparison. The cache lives under state/ (private,
+# 0600) and is written atomically; status still changes no kernel state.
+#
+# Each record also carries the judge version and a digest over every field, so
+# a truncated, edited or older-version file is a miss (recompute), never a
+# verdict. Bump FW_CHECK_VERSION whenever the comparison logic changes: old
+# records then stop matching and are rebuilt on the next tick.
+FW_CHECK_VERSION=2
+FW_CACHE_TTL=30
+CACHE_SIG=
+
+expect_signature() {
+    [ -n "$CACHE_SIG" ] && return 0
+    CACHE_SIG=$(printf '%s\n' "$MARK" "$CLEAR_MARK" "$SET_MARK" "$CONNMASK" \
+        "$TPROXY_PORT" "$LO4" "$LO6" "$ALIAS_SOCKS" "$ALIAS_HTTP" \
+        "$ALIAS_HEALTH" "$TO_SOCKS" "$TO_HTTP" "$TO_HEALTH" \
+        "$uids" "$dest4" "$dest6" | bb sha256sum 2>/dev/null) || CACHE_SIG=
+    CACHE_SIG=${CACHE_SIG%% *}
+    [ -n "$CACHE_SIG" ]
+}
+
+cache_file() { printf '%s/firewall-check-%s-%s.cache\n' "$STATE" "$1" "$2"; }
+
+cache_lookup() { # FAM TABLE SIG SHA
+    cache_hit=0
+    [ -n "$STATE" ] && [ -d "$STATE" ] && [ ! -L "$STATE" ] || return 1
+    cl_f=$(cache_file "$1" "$2")
+    [ -f "$cl_f" ] && [ ! -L "$cl_f" ] || return 1
+    cl_want_sig=$3
+    cl_want_sha=$4
+    cl_line1= cl_line2=
+    # Exactly two lines: the record and its integrity digest. No trailing
+    # newline, a third line or a missing digest is a malformed record.
+    { IFS= read -r cl_line1 <&3 &&
+      IFS= read -r cl_line2 <&3 &&
+      ! IFS= read -r cl_junk <&3; } 3<"$cl_f" 2>/dev/null || return 1
+    # sig sha run ts verdict version, exactly six fields.
+    cl_noglob=0
+    case $- in *f*) cl_noglob=1 ;; esac
+    set -f
+    set -- $cl_line1
+    [ "$cl_noglob" = 1 ] || set +f
+    [ $# -eq 6 ] || return 1
+    cl_sig=$1; cl_sha=$2; cl_run=$3; cl_ts=$4; cl_verdict=$5; cl_ver=$6
+    [ "$cl_ver" = "$FW_CHECK_VERSION" ] || return 1
+    [ "$cl_sig" = "$cl_want_sig" ] && [ "$cl_sha" = "$cl_want_sha" ] || return 1
+    [ -n "$cl_verdict" ] || return 1
+    case $cl_run$cl_ts in ''|*[!0-9]*) return 1 ;; esac
+    case $cl_line2 in
+        'sum '*) cl_sum=${cl_line2#sum } ;;
+        *) return 1 ;;
+    esac
+    [ ${#cl_sum} -eq 64 ] || return 1
+    case $cl_sum in *[!0-9a-f]*) return 1 ;; esac
+    cl_actual=$(printf '%s' \
+        "v$cl_ver|$cl_sig|$cl_sha|$cl_run|$cl_ts|$cl_verdict" |
+        bb sha256sum 2>/dev/null) || return 1
+    cl_actual=${cl_actual%% *}
+    [ "$cl_actual" = "$cl_sum" ] || return 1
+    cl_now=$(bb date +%s 2>/dev/null) || return 1
+    case $cl_now in ''|*[!0-9]*) return 1 ;; esac
+    [ "$cl_ts" -le "$cl_now" ] || return 1
+    [ $((cl_now - cl_ts)) -le "$FW_CACHE_TTL" ] || return 1
+    cache_hit=1
+    CACHE_RUN=$cl_run
+    CACHE_VERDICT=$cl_verdict
+    return 0
+}
+
+cache_next_run() { # FAM TABLE
+    cn_run=1
+    cn_f=$(cache_file "$1" "$2")
+    if [ -f "$cn_f" ] && [ ! -L "$cn_f" ]; then
+        cn_prev=
+        { IFS=' ' read -r _ _ cn_prev _ _ _ < "$cn_f"; } 2>/dev/null || cn_prev=
+        case $cn_prev in ''|*[!0-9]*) cn_prev=0 ;; esac
+        cn_run=$((cn_prev + 1))
+    fi
+    printf '%s\n' "$cn_run"
+}
+
+cache_store() { # FAM TABLE SIG SHA RUN VERDICT
+    cs_out=$(cache_file "$1" "$2")
+    cs_ts=$(bb date +%s 2>/dev/null) || return 0
+    cs_sum=$(printf '%s' \
+        "v$FW_CHECK_VERSION|$3|$4|$5|$cs_ts|$6" |
+        bb sha256sum 2>/dev/null) || return 0
+    cs_sum=${cs_sum%% *}
+    [ -n "$cs_sum" ] || return 0
+    cs_tmp=$(bb mktemp "$STATE/.fwcache.XXXXXXXX" 2>/dev/null) || return 0
+    if ! printf '%s %s %s %s %s %s\n' "$3" "$4" "$5" "$cs_ts" "$6" "$FW_CHECK_VERSION" > "$cs_tmp" ||
+        ! printf 'sum %s\n' "$cs_sum" >> "$cs_tmp" ||
+        ! bb chmod 600 -- "$cs_tmp" 2>/dev/null ||
+        ! bb mv -fT -- "$cs_tmp" "$cs_out"; then
+        bb rm -f -- "$cs_tmp" 2>/dev/null || :
+    fi
+    return 0
+}
+
+# Judge one table's dump against EXPECT. 0 healthy, 1 drift (DRIFT set), and a
+# comparison error is fail-closed drift as well (never "no drift").
+check_table() { # FAM TABLE DUMP
+    ct_f=$1; ct_t=$2; ct_dump=$3
+    ct_sha=
+    if expect_signature; then
+        ct_sha=$(printf '%s\n' "$ct_dump" | bb sha256sum 2>/dev/null) || ct_sha=
+        ct_sha=${ct_sha%% *}
+    fi
+    if [ -n "$ct_sha" ] && cache_lookup "$ct_f" "$ct_t" "$CACHE_SIG" "$ct_sha"; then
+        case $CACHE_VERDICT in
+            ok) return 0 ;;
+            '') return 0 ;;
+            *) DRIFT=$CACHE_VERDICT; return 1 ;;
+        esac
+    fi
+    ct_rc=0
+    ct_out=$(printf '%s\n@@RULES\n%s' "$ct_dump" "$EXPECT" | bb awk "$FW_CHECK_AWK") ||
+        ct_rc=$?
+    ct_run=$(cache_next_run "$ct_f" "$ct_t")
+    if [ "$ct_rc" = 0 ]; then
+        [ -n "$ct_sha" ] && cache_store "$ct_f" "$ct_t" "$CACHE_SIG" "$ct_sha" "$ct_run" ok
+        return 0
+    fi
+    if [ "$ct_rc" = 1 ] && [ -n "$ct_out" ]; then
+        DRIFT=$ct_out
+        [ -n "$ct_sha" ] && cache_store "$ct_f" "$ct_t" "$CACHE_SIG" "$ct_sha" "$ct_run" "$DRIFT"
+        return 1
+    fi
+    DRIFT=check-$ct_f-$ct_t
+    return 1
+}
 
 check_family() { # 4|6
     set_family_tools "$1" || { DRIFT=family-$1; return 1; }
     if [ "$HAVE_NAT" = 1 ]; then
-        ck_nat nat-jump OUTPUT -j "$NAT_CHAIN" || return 1
+        table_dump 4 nat || { DRIFT=nat-dump; return 1; }
+        [ "$TD_RC" = 0 ] || { DRIFT=nat-dump; return 1; }
+        EXPECT=
+        cr_rule nat-jump OUTPUT -j "$NAT_CHAIN"
         for cf_pair in "$ALIAS_SOCKS:$TO_SOCKS" "$ALIAS_HTTP:$TO_HTTP" "$ALIAS_HEALTH:$TO_HEALTH"; do
             cf_d=${cf_pair%%:*}; cf_t=${cf_pair#*:}
-            ck_nat "nat-redirect-$cf_d" "$NAT_CHAIN" -d 127.0.0.1/32 -p tcp -m tcp \
-                --dport "$cf_d" -j REDIRECT --to-ports "$cf_t" || return 1
+            cr_rule "nat-redirect-$cf_d" "$NAT_CHAIN" -d 127.0.0.1/32 -p tcp -m tcp \
+                --dport "$cf_d" -j REDIRECT --to-ports "$cf_t"
         done
+        check_table 4 nat "$TD_DUMP" || return 1
     fi
-    ck_mg out-jump OUTPUT -j "$OUT_CHAIN" || return 1
-    ck_mg pre-jump PREROUTING -i lo -m mark --mark "$MARK" -j "$PRE_CHAIN" || return 1
+    table_dump "$1" mangle || { DRIFT=mangle-dump-$1; return 1; }
+    [ "$TD_RC" = 0 ] || { DRIFT=mangle-dump-$1; return 1; }
+    EXPECT=
+    cr_rule out-jump OUTPUT -j "$OUT_CHAIN"
+    cr_rule pre-jump PREROUTING -i lo -m mark --mark "$MARK" -j "$PRE_CHAIN"
     for cf_u in $uids; do
-        ck_mg "out-uid-$cf_u-mark" "$OUT_CHAIN" -m owner --uid-owner "$cf_u" \
-            -j MARK --set-xmark "$CLEAR_MARK" || return 1
-        ck_mg "out-uid-$cf_u" "$OUT_CHAIN" -m owner --uid-owner "$cf_u" -j RETURN || return 1
+        cr_rule "out-uid-$cf_u-mark" "$OUT_CHAIN" -m owner --uid-owner "$cf_u" \
+            -j MARK --set-xmark "$CLEAR_MARK"
+        cr_rule "out-uid-$cf_u" "$OUT_CHAIN" -m owner --uid-owner "$cf_u" -j RETURN
     done
     if [ "$FAM" = 4 ]; then cf_dests=$dest4; else cf_dests=$dest6; fi
     for cf_x in $cf_dests; do
-        ck_mg "out-dest-$cf_x-mark" "$OUT_CHAIN" -d "$cf_x" \
-            -j MARK --set-xmark "$CLEAR_MARK" || return 1
-        ck_mg "out-dest-$cf_x" "$OUT_CHAIN" -d "$cf_x" -j RETURN || return 1
+        cr_rule "out-dest-$cf_x-mark" "$OUT_CHAIN" -d "$cf_x" \
+            -j MARK --set-xmark "$CLEAR_MARK"
+        cr_rule "out-dest-$cf_x" "$OUT_CHAIN" -d "$cf_x" -j RETURN
     done
-    ck_mg out-established "$OUT_CHAIN" -m conntrack --ctstate RELATED,ESTABLISHED \
-        -m connmark ! --mark "$MARK" -j RETURN || return 1
-    ck_mg out-restore "$OUT_CHAIN" -m connmark --mark "$MARK" \
-        -j CONNMARK --restore-mark --nfmask "$CONNMASK" --ctmask "$CONNMASK" || return 1
-    ck_mg out-mark-return "$OUT_CHAIN" -m connmark --mark "$MARK" -j RETURN || return 1
+    cr_rule out-established "$OUT_CHAIN" -m conntrack --ctstate RELATED,ESTABLISHED \
+        -m connmark ! --mark "$MARK" -j RETURN
+    cr_rule out-restore "$OUT_CHAIN" -m connmark --mark "$MARK" \
+        -j CONNMARK --restore-mark --nfmask "$CONNMASK" --ctmask "$CONNMASK"
+    cr_rule out-mark-return "$OUT_CHAIN" -m connmark --mark "$MARK" -j RETURN
     for cf_p in tcp udp; do
-        ck_mg "out-$cf_p-mark" "$OUT_CHAIN" -p "$cf_p" -j MARK --set-xmark "$SET_MARK" || return 1
-        ck_mg "out-$cf_p-save" "$OUT_CHAIN" -p "$cf_p" \
-            -j CONNMARK --save-mark --nfmask "$CONNMASK" --ctmask "$CONNMASK" || return 1
-        ck_mg "out-$cf_p-return" "$OUT_CHAIN" -p "$cf_p" -j RETURN || return 1
-        ck_mg "pre-$cf_p" "$PRE_CHAIN" -p "$cf_p" -m mark --mark "$SET_MARK" \
+        cr_rule "out-$cf_p-mark" "$OUT_CHAIN" -p "$cf_p" -j MARK --set-xmark "$SET_MARK"
+        cr_rule "out-$cf_p-save" "$OUT_CHAIN" -p "$cf_p" \
+            -j CONNMARK --save-mark --nfmask "$CONNMASK" --ctmask "$CONNMASK"
+        cr_rule "out-$cf_p-return" "$OUT_CHAIN" -p "$cf_p" -j RETURN
+        cr_rule "pre-$cf_p" "$PRE_CHAIN" -p "$cf_p" -m mark --mark "$SET_MARK" \
             -j TPROXY --on-port "$TPROXY_PORT" --on-ip "$LO_IP" \
-            --tproxy-mark "$MARK" || return 1
+            --tproxy-mark "$MARK"
     done
+    check_table "$1" mangle "$TD_DUMP" || return 1
     ip_rule_present "$IPF" || { DRIFT="iprule-$1"; return 1; }
     ip_route_present "$IPF" || { DRIFT="route-$1"; return 1; }
     if [ "$1" = 4 ]; then
@@ -556,21 +1003,80 @@ check_family() { # 4|6
 }
 
 v6_state() { if regular "$V6_FILE"; then bb cat -- "$V6_FILE" 2>/dev/null; fi; }
-v6_present() { i_mangle -S "$OUT_CHAIN" >/dev/null 2>&1; }
+
+# Recorded IPv6 intent: on, off, missing or corrupt. Missing and corrupt are
+# deliberately distinct: a missing record can still be resolved by an explicit
+# "the chain is not there" read, while corrupt content proves nothing.
+v6_record_state() {
+    if regular "$V6_FILE"; then
+        vr_v=$(bb cat -- "$V6_FILE" 2>/dev/null) || { printf 'corrupt\n'; return 0; }
+        case $vr_v in
+            on) printf 'on\n' ;;
+            off|off:*) printf 'off\n' ;;
+            *) printf 'corrupt\n' ;;
+        esac
+        return 0
+    fi
+    if [ -e "$V6_FILE" ] || [ -L "$V6_FILE" ]; then
+        printf 'corrupt\n'
+    else
+        printf 'missing\n'
+    fi
+}
+
+# Probe the owned v6 chain: 0 present, 1 explicitly absent (the table was read
+# and has no such chain), 2 the question could not be answered (dump failed,
+# timed out, was empty or was not a -S dump at all). 2 is fail-closed: "we
+# could not look" must never be read as "nothing to check".
+v6_chain_state() {
+    table_dump 6 mangle || return 2
+    [ "$TD_RC" = 0 ] || return 2
+    [ -n "$TD_DUMP" ] || return 2
+    if ! printf '%s\n' "$TD_DUMP" | bb awk '
+        /^[[:space:]]*$/ { next }
+        /^-[APN] [^[:space:]]/ { next }
+        { exit 1 }
+    ' 2>/dev/null; then
+        return 2
+    fi
+    case '
+'"$TD_DUMP"'
+' in
+        *'
+-N '"$OUT_CHAIN"'
+'*) return 0 ;;
+    esac
+    return 1
+}
+
+v6_present() {
+    v6_chain_state || return 1
+}
 
 # One verdict for both status and ensure; keeps the first drift name in $DRIFT.
 plane_healthy() {
     check_family 4 || return 1
-    vs=$(v6_state 2>/dev/null) || vs=
-    case $vs in
-        on) check_family 6 || return 1 ;;
-        off|off:*) : ;;
+    v6_rec=$(v6_record_state)
+    case $v6_rec in
+        on)
+            check_family 6 || return 1
+            return 0 ;;
+        off)
+            return 0 ;;
+        missing)
+            # Without a record, only a read that positively shows no v6 chain
+            # can be skipped. A chain we cannot account for, or a probe that
+            # failed, is unknown and must be repaired (which records the state).
+            v6_cs=0
+            v6_chain_state || v6_cs=$?
+            case $v6_cs in
+                1) return 0 ;;
+                *) DRIFT=v6-unknown; return 1 ;;
+            esac ;;
         *)
-            # Unknown recorded state: only enforce v6 when a chain already exists.
-            FWTOOL=$IP6T
-            if v6_present; then check_family 6 || return 1; fi ;;
+            DRIFT=v6-unknown
+            return 1 ;;
     esac
-    return 0
 }
 
 # Full status. Keeps the first drift name in $DRIFT and prints one line. An off
@@ -665,7 +1171,7 @@ restore_accept_local() {
 }
 
 # Removes only what this package can prove it built. The shared PH_BG_* names,
-# the configured ip rule and table are indistinguishable from a legacy plane once
+# the configured ip rule and table are indistinguishable from another tool's plane once
 # our marker is gone, so without state/firewall-plane the safe answer is to
 # change nothing. Returns the real rc; a partial failure keeps the marker so a
 # later run (or uninstall) can retry the same evidence.
@@ -694,6 +1200,7 @@ do_remove() {
     restore_accept_local || rc=1
     if [ "$rc" = 0 ]; then
         bb rm -f -- "$V6_FILE"
+        bb rm -f -- "$PLANE_REF"
         bb rm -f -- "$PLANE_FILE" || rc=1
     fi
     if [ "$rc" = 0 ]; then

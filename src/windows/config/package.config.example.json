@@ -36,25 +36,20 @@
     "log_size_kb": 1024,
     "log_keep": 4,
     "stop_timeout": "15 sec",
+    "start_timeout_seconds": 120,
     "recovery_actions": "restart/30000/restart/120000",
     "recovery_reset_seconds": 86400
   },
   "supervisor": {
     "poll_seconds": 10,
     "health_interval_seconds": 300,
-    "health_timeout_seconds": 65,
-    "reload_timeout_seconds": 70
+    "health_timeout_seconds": 65
   },
   "apply": {
     "jq_timeout_ms": 120000,
-    "settle_seconds": 65,
     "health_timeout_seconds": 60,
     "health_timeout_ms": 70000,
-    "reload_timeout_ms": 40000,
-    "xray_test_timeout_ms": 120000,
-    "sample_timeout_base_ms": 2100000,
-    "sample_timeout_per_node_ms": 90000,
-    "sample_timeout_max_ms": 7200000
+    "xray_test_timeout_ms": 120000
   },
   "health": {
     "probe_timeout_seconds": 60,
@@ -65,27 +60,8 @@
       204
     ]
   },
-  "sample": {
-    "port_window_start": 18000,
-    "port_window_end": 30000,
-    "latency_attempts": 3,
-    "latency_timeout_seconds": 8,
-    "download_timeout_seconds": 15,
-    "site_timeout_seconds": 10,
-    "ready_attempts": 20,
-    "ready_interval_ms": 100
-  },
   "inbox": {
-    "files": [
-      "snapshot.json",
-      "devices.json",
-      "rules.json"
-    ],
-    "ready_marker": ".ready",
-    "attempted_marker": ".attempted",
-    "lock_file": "inbox.lock",
     "apply_lock_file": "apply.lock",
-    "work_lock_file": "service-work.lock",
     "max_entries": 1024,
     "max_bytes": 67108864
   },

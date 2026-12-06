@@ -13,7 +13,7 @@
 #
 #   absent  nothing holds it; acquire may publish.
 #   stale   the recorded boot differs, the pid is gone, the recorded start time
-#           no longer matches, or the record has no owner at all (a legacy bare
+#           no longer matches, or the record has no owner at all (a bare
 #           mkdir lock, or a run killed before it wrote anything).
 #   busy    the recorded process is alive and identical; nobody may take it.
 #

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Generate the shell and PowerShell views of the contract.
 
-``lib/contract.py`` is the source of truth. The POSIX publishers source
-``lib/generated/shell.env`` and the Windows publisher dot-sources
-``lib/generated/contract.ps1``; neither repeats a literal itself.
+``lib/contract.py`` is the source of truth for the generated mirror. The v1.1
+publishers take every value on the command line and no longer source these
+files; they are kept as the machine-readable view of the same vocabulary.
 
     generate.py --config FILE --root DIR            # write lib/generated
     generate.py --config FILE --root DIR --check    # compare, exit 1 on drift
@@ -73,7 +73,6 @@ def shell_view(config):
         ('PD_STATUS_OPERATION_LOCK', contract.STATUS_OPERATION_LOCK),
         ('PD_STATUS_LOCK_DIR', contract.STATUS_LOCK_DIR),
         ('PD_DEVICE_LOCK', contract.DEVICE_LOCK_RELATIVE),
-        ('PD_DEVICE_LOCKUTIL', contract.DEVICE_LOCKUTIL_RELATIVE),
         ('PD_PYTHON', config.get('python')),
         ('PD_BUNDLE_FILES', ' '.join(contract.BUNDLE_FILES)),
         ('PD_TERMINAL_APPLY', ' '.join(contract.TERMINAL_APPLY)),

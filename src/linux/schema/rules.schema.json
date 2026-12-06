@@ -59,6 +59,11 @@
           "not": {"enum": ["auto", "block", "direct", "warp", "proxy"]}
         },
         "enabled": {"type": "boolean", "default": true},
+        "filter": {
+          "description": "site (default): membership is limited to nodes proven against the pool site URL plus the country/source/exclude filters. none: no site probe and no country/source filter; the pool takes the same top-take rows as the auto pool, so with a relay switch it becomes \"auto members over the relay chain\".",
+          "enum": ["site", "none"],
+          "default": "site"
+        },
         "site": {"$ref": "#/definitions/site"},
         "match": {
           "type": "object",

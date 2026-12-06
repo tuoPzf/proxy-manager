@@ -1,138 +1,117 @@
-# proxy-agent-windows 设备端包
+# proxy-agent-windows 设备端包（v1.1）
 
-一台 Windows 主机上的代理控制面包：收件箱（inbox）驱动的 apply 事务、健康 supervisor、两份渲染出的 WinSW 服务定义，以及一套 jq/schema 树。所有路径、服务名、端口窗口与超时都来自 `config/package.config.json`；payload 自身不含部署路径。
+一台 Windows 主机上的代理设备包：收件箱（inbox）里由控制端发布 `bundle-<snapshot>-<attempt>`，设备端在一个独占锁内领取、校验、生成运行代、切换 WinSW 服务并证明新代真的在跑。所有路径、服务名、超时与 ACL 都来自 `config/package.config.json`；包内不含部署路径。
 
 ## 目录
 
 ```
 VERSION                              已安装的包版本
-MANIFEST.json                        版本、每个 payload 文件的 sha256、操作者二进制
-install.ps1                          校验 bundle、发布 payload、渲染并注册服务
-upgrade.ps1                          只替换代码，带 manifest.before/after 与回滚
-uninstall.ps1                        删除哈希匹配的受管文件，保留操作者数据
+MANIFEST.json                        bundle 清单：每个 payload 文件的 sha256、随包二进制
+install.ps1                          校验 bundle、发布 payload、建 state、注册服务
+upgrade.ps1                          只替换代码（含 lib/v11），保留 install-id 与 state
+uninstall.ps1                        只删除身份匹配的包对象，保留 state/config/logs
 status.ps1                           key=value 或 -Json 状态输出
-lib/paths.ps1                        配置解析、缺省值、校验、派生与进程辅助函数
-lib/jq-helper.ps1                    唯一的 jq 入口（Invoke-Jq、Get-CanonicalHash）
-lib/apply.ps1                        一次 inbox bundle 的事务化 apply
-lib/sample.ps1                       apply 使用的设备端本地探针
-lib/health.ps1                       针对已生效配置的只读健康探测
-lib/supervisor.ps1                   WinSW 服务入口：inbox 轮询、健康、reload 恢复
-lib/inbox.ps1                        inbox 协议：ready 标记、私有副本、attempt 记录
+apply.ps1                            apply 入口：取锁后运行 v1.1 事务引擎
+lib/paths.ps1                        配置解析、校验、派生与进程辅助
 lib/acl.ps1                          受保护目录、文件与记录
-lib/jq/*.jq                          校验、规范 JSON、评分、配置构建与健康计划
-lib/jq/schema/*.json                 devices、rules 与 snapshot 的 JSON Schema
+lib/health.ps1                       针对某一代配置/规则池计划的只读健康探测
+lib/supervisor.ps1                   WinSW 服务入口：有 bundle 时跑 apply，按间隔跑 guard
+lib/v11/digest.ps1                   字节流摘要契约（与 POSIX 同向量）
+lib/v11/lock.ps1                     state\apply.lock（FileShare.None）
+lib/v11/state.ps1                    state 布局、记录、receipt/barrier/freeze/index
+lib/v11/service.ps1                  服务镜像路径解析（卸载核验服务是否仍跑本包 bin 内的镜像）
+lib/v11/apply.ps1                    事务引擎：reconcile→claim→…→commit
+lib/v11/fileid.ps1                   文件 ID（GetFileInformationByHandle）与 ACL 证明
+lib/jq/*.jq                          校验、配置构建与健康计划
+lib/jq/schema/*.json                 devices、rules、snapshot 的 JSON Schema
+vendor/windows/                      静态 xray.exe、jq.exe、winsw.exe、curl.exe 与 geo 数据
+licenses/                            Xray/jq/curl/WinSW 许可证全文与 BOM.md
 lib/jq/MANIFEST.sha256               lib/jq 每个资产的 sha256（安装时校验）
-platform/windows/reload.ps1          重启 Xray 并证明健康监听属于它
-platform/windows/service.xml.tmpl    带显式占位符的 WinSW 定义模板（含可选 XRAY_LOCATION_ASSET 环境项）
+platform/windows/v11-hooks.ps1       平台钩子：base、materialize、restart、verify、health、stop
+platform/windows/service.xml.tmpl    带显式占位符的 WinSW 定义模板
 config/package.config.example.json   操作者配置模板
 config/package.config.schema.json    lib/paths.ps1 接受的键树
+tests/run_windows_v11_tests.py       无 PowerShell 环境下的结构测试
 docs/                                本文件、INSTALL.md 与 UPGRADE.md
 ```
 
-安装后同一棵树位于 `install_root` 之下。两份服务定义渲染到 `paths.bin`，名为 `<service>.xml`，各自旁边是一份复制过来的 WinSW，名为 `<service>.exe`——WinSW 要求包装器与其 XML 同名。
+安装后同一棵树位于 `install_root` 之下；两份服务定义渲染到 `paths.bin`，名为 `<service>.xml`，旁边是复制过来的 WinSW（`<service>.exe`）。
 
-## 配置
+## 发布与领取
 
-`config/package.config.json` 按 JSON 读取，从不被 dot-source。未知键、类型错误、越界数值以及逃出 `install_root` 的路径，都会在写入任何内容之前终止调用方。`paths.*` 与 `binaries.*` 可以引用先前的键，形如 `{install_root}`、`{paths.bin}`。
+控制端把四个正式文件（`snapshot.json`、`devices.json`、`rules.json`、`run.json`）和提交标记 `bundle.json` 放进 `<inbox>\bundle-<snapshot_id>-<attempt_id>\`。`bundle.json` 最后放入且不含自身哈希。设备端：
 
-`install_root` 是唯一没有字面缺省值的键：它由 `[Environment]::GetFolderPath('CommonApplicationData')` 加 `\proxy-package` 派生，因此任何盘符或前缀都能直接使用，无需改代码。显式设置它可以移动安装位置。
+- 只把 `bundle.json` 存在且合法的目录视为已提交；缺标记的目录只在 `state\attention` 记一笔，不领取、不删除、不隔离；
+- 领取是把目录原子 `Directory.Move` 到 `<inbox>\claimed-<attempt>`，随后在 `state\work-<attempt>` 的副本上重算全部哈希与 schema；
+- 两个进程不可能同时领取：`apply.ps1` 在整个事务期间持有 `state\apply.lock`（`FileShare.None`），拿不到就以 75 退出，进程退出由内核释放。
 
-键与 `config/package.config.schema.json` 的声明一致：
+## 状态与事务
 
-| 键 | 类型 | 含义 |
-| --- | --- | --- |
-| `install_root` | 路径 | 包安装根目录 |
-| `device.id` | id | 本次安装服务的设备；必须是 `devices.json` 中 Windows 条目的名字 |
-| `paths.state` | 路径 | 状态目录：`applied.json`、`pending.json`、`last-good.json`、锁、`device-id` |
-| `paths.inbox` | 路径 | 由发布方所有的收件箱（inbox） |
-| `paths.config` | 路径 | 本包接管并替换的 Xray 配置文件 |
-| `paths.package_config` | 路径 | 本文件的安装副本 |
-| `paths.logs` | 路径 | WinSW 服务日志 |
-| `paths.bin` | 路径 | WinSW 包装器及其 XML |
-| `paths.lib` | 路径 | `lib/*.ps1` 与 `lib/jq` |
-| `paths.platform` | 路径 | `reload.ps1` 与 `service.xml.tmpl` |
-| `binaries.xray`、`binaries.jq`、`binaries.curl`、`binaries.winsw` | 路径 | 缺省从包内 `vendor\windows\` 复制到位的可执行文件；`-BinarySource` 可覆盖来源 |
-| `binaries.powershell`、`binaries.sc` | 路径 | 系统工具；缺省位于 `SystemRoot` 下 |
-| `services.supervisor.name` | 名称 | supervisor 服务 id |
-| `services.supervisor.description` | 文本 | supervisor 服务描述 |
-| `services.xray.name` | 名称 | Xray 服务 id；必须与 supervisor 名不同 |
-| `services.xray.description` | 文本 | Xray 服务描述 |
-| `services.start_type` | 枚举 | supervisor 的启动类型：`Automatic`、`Manual` 或 `Disabled` |
-| `services.xray_start_type` | 枚举 | Xray 服务的启动类型 |
-| `services.log_mode` | 枚举 | WinSW `<log mode>`：`roll-by-size`、`roll` 或 `roll-by-time` |
-| `services.log_size_kb`、`services.log_keep` | 整数 | WinSW 轮转大小与保留文件数 |
-| `services.stop_timeout` | 文本 | WinSW `<stoptimeout>`，例如 `15 sec` |
-| `services.recovery_actions`、`services.recovery_reset_seconds` | 文本/整数 | `sc failure` 动作与重置周期 |
-| `supervisor.poll_seconds` | 整数 | inbox 轮询间隔 |
-| `supervisor.health_interval_seconds` | 整数 | supervisor 两次健康检查之间的间隔 |
-| `supervisor.health_timeout_seconds` | 整数 | 单次健康检查的包装器上限 |
-| `supervisor.reload_timeout_seconds` | 整数 | supervisor reload 尝试的包装器上限 |
-| `apply.jq_timeout_ms` | 整数 | 单次 jq 调用的包装器上限 |
-| `apply.settle_seconds` | 整数 | 安装候选配置到探测之间的等待 |
-| `apply.health_timeout_seconds` | 整数 | apply 健康探测的时间预算 |
-| `apply.health_timeout_ms` | 整数 | 该次探测的包装器上限 |
-| `apply.reload_timeout_ms` | 整数 | 事务内 reload 的包装器上限 |
-| `apply.xray_test_timeout_ms` | 整数 | `xray run -test` 的包装器上限 |
-| `apply.sample_timeout_base_ms`、`apply.sample_timeout_per_node_ms`、`apply.sample_timeout_max_ms` | 整数 | 采样预算：基数、每节点增量与上限 |
-| `health.probe_timeout_seconds` | 整数 | 探测总时间预算 |
-| `health.probe_max_seconds` | 整数 | 单次 curl 请求上限 |
-| `health.retry_delay_seconds` | 整数 | 唯一一次传输重试前的等待 |
-| `health.latency_codes` | 数组 | 视为可达的 HTTP 状态码 |
-| `sample.port_window_start`、`sample.port_window_end` | 整数 | 探针使用的环回端口窗口 |
-| `sample.latency_attempts`、`sample.latency_timeout_seconds` | 整数 | 延迟探测次数与上限 |
-| `sample.download_timeout_seconds`、`sample.site_timeout_seconds` | 整数 | 下载与站点探测上限 |
-| `sample.ready_attempts`、`sample.ready_interval_ms` | 整数 | 等待探针监听就绪的次数与间隔 |
-| `inbox.files` | 数组 | 三件套文件名 |
-| `inbox.ready_marker`、`inbox.attempted_marker` | 名称 | `.ready` 与 `.attempted` 标记名 |
-| `inbox.lock_file`、`inbox.apply_lock_file`、`inbox.work_lock_file` | 名称 | `paths.state` 之下的锁文件名 |
-| `inbox.max_entries`、`inbox.max_bytes` | 整数 | 单次发布 bundle 的条目数与字节上限 |
-| `log.level` | 枚举 | 写入新基础配置的 Xray loglevel |
-| `acl.owner_sid` | SID | 所有新建对象强制属主 |
-| `acl.allowed_sids` | 数组 | 允许出现在新建对象上的唯一一组身份 |
-| `acl.rights` | 枚举 | 授予这些身份的权限 |
+```
+state\
+  install-id                    随机 32 hex，安装时创建一次
+  installed                     {"gen":"...","at":"..."}，首次提交后存在
+  applied.json last-good.json active
+  generations\<gen>\config.json 该代独立配置（受保护 ACL）
+  generations\<gen>\{meta,rules}.json
+  pending.json claim.json
+  receipts\<attempt>.json       只创建一次的终态回执
+  attempts.log                  可由 receipts 重建的索引
+  barriers\<attempt> quarantine\<attempt>\ freeze attention diagnostics
+  base-config.json params       设备自有；首包生成 base
+```
 
-`config/package.config.schema.json` 既是接受的键树也是校验器：`lib/paths.ps1` 解释它（类型、模式、范围、枚举、数组元素），schema 未声明的键一律拒绝。`config/package.config.example.json` 提供回退值；交付测试会比较它的键集合与 schema，两者无法在无人察觉时脱节。`install_root` 是示例唯一省略的键：它在代码中派生，这也是针对字面部署路径的 grep 能保持干净的原因。
+一个 apply 的固定顺序：`lock → reconcile → claim → work → verify → dedupe → measure → generation → pending(prepared) → activate → restart → verify-run → health → pending(verified) → commit(applied/last-good) → receipt → installed → cleanup`。每次切换前先写 `pending.json`；验证通过才写 `applied.json` 与回执。失败按契约回滚到旧代并写回执/屏障；回滚不能证明时写 `freeze`，此后设备只报告、不再切换。回执词汇不变，实际失败的步骤另记一笔 `state\attention`（`apply-fail:<reason>:<attempt>`）。
 
-二进制随包交付：`vendor\windows\`（`xray.exe`、`jq.exe`、`winsw.exe`、`geoip.dat`、`geosite.dat`）由 `install.ps1` 复制到 `binaries.*` 与 `paths.config` 同目录，`-BinarySource DIR` 可改用自备构建。归档约 29 MB，装完约 81 MB；版本与许可证见包根 `THIRD-PARTY-LICENSES.md`（Xray-core MPL-2.0、jq MIT、curl MIT、WinSW MIT）。
+## 本机测速与建池
+
+去重之后、生成代之前，`Invoke-V11PlatformMeasure` 对本快照的节点在本机测速：每个节点用 `xray.exe` 起一个临时探针，只绑定 `127.0.0.1` 上一个当前空闲的高位端口（避开全部现有 LISTEN 与设备健康端口），带随机密码，跑完立即结束。探测口径与 POSIX 采样一致：同一份 `rules.json`、3 次延迟请求（200/204）、至少 2 次成功才下载、下载轮数与字节数取自 `probe`、站点按 `codes` 与 `protected_rounds` 判定。
+
+测速按快照索引的余数类分片并行，与三端 shell 版一致：默认 `V11_MEASURE_SHARDS=4`（上限 8，自动收敛到节点数），每片是一个独立子进程，带自己的 work 副本（`snapshot.json` 只含本片节点）、自己的输出和临时目录，探针状态与端口互不共享；某片端口被兄弟进程抢走时换端口重试。每片的行键仍是原始全局索引，全部子进程成功后才按快照顺序归并并按全局打分排序一次；任一片非 0、超时或缺输出即整体失败，不丢节点。`V11_MEASURE_SHARDS=1` 时走原来的单进程路径（不 spawn）。
+
+输出是该设备自己测出的排名数组（`rtt`/`speed`/`reliability`/`eligible`/`sites` 加共享打分 `score`），路径经 `V11_MEASUREMENTS` 交给 `platform_materialize`；`run.json` 只是控制端的投递摘要，不参与建池。测速失败或结果不是数组时写 `failed` + `measure-failed` 回执与屏障，隔离本包、清理工作副本，**不**切代、不动正在运行的服务。
+
+建池时 `pools[]` 可选 `filter`：缺省 `site` 沿用站点探测与 `match` 过滤；`filter: "none"` 跳过站点探测和名单过滤，直接取与 auto 池相同的排名前 `take` 个成员（站点路由规则仍保留）。
+
+对账分两级：先按 attempt 处理 pending/claim/claimed（恢复或冻结），再检查 `applied × active × installed` 的一致性；正常替换 active 与写 applied 之间的瞬态不会误判为损坏。
+
+## 运行代证明
+
+每一代有自己的 `config.json`。`platform_restart` 重写 Xray 服务的 WinSW XML，把参数指向该代路径，然后 `Restart-Service`；记录 run proof 后还会等该子进程自己的健康端口进入 LISTEN（≤10s），读不到健康端口或超时就用身份核验的 stop 清理并返回失败。`platform_verify` 证明：
+
+- 服务 `Win32_Service.ProcessId` 与重启时记录的一致；
+- 服务的**直接子进程**里恰好一个 `xray.exe`（多于一个是失败）；
+- `Win32_Process.CommandLine` 以精确 argv 元素包含该代配置路径；
+- `config.json` 的 sha256 仍等于 `meta.json`，且 ACL 只允许配置的系统身份；
+- 健康端口由该子进程 LISTEN；一次请求期间 `Get-NetTCPConnection -State Established -OwningProcess <child>` 能观测到归它所有的连接，请求前后服务 PID 与子进程 PID/创建时间不变。
+
+HTTP 204 属于 `platform_health`：它对该代自己的 `rules.json` 跑池计划，所以可证明的空池以 `applied-degraded` 提交，而不是回滚。
 
 ## 服务
 
-由 `platform/windows/service.xml.tmpl` 渲染出两个 WinSW 服务：
+- `services.supervisor.name` — `powershell.exe -File <lib>\supervisor.ps1 -Device <id>`；有已提交 bundle/残留 claim/pending 时运行 `apply.ps1`，按 `supervisor.health_interval_seconds` 运行 `apply.ps1 -Guard`（只读健康）。开机时若 Xray 服务已停止且未禁用，supervisor 启动它。
+- `services.xray.name` — 安装时渲染为 `xray.exe run -config <paths.config>`，第一次成功提交后由事务改为指向活动代的 `state\generations\<gen>\config.json`。定义带 `<env name="XRAY_LOCATION_ASSET" .../>`。
 
-- `services.supervisor.name` — `powershell.exe -File <lib>\supervisor.ps1 -Device <id>`。轮询 inbox、执行 apply，并在每个间隔做一次健康/reload 检查。
-- `services.xray.name` — `xray.exe run -config <paths.config>`。开机时若它已停止且未被禁用，由 supervisor 启动。它的定义带 `<env name="XRAY_LOCATION_ASSET" value="<paths.config 的父目录>"/>`，WinSW 2.x 把该变量放进子进程环境，Xray 因此能从 geo 数据已复制到的目录加载 `geoip.dat`/`geosite.dat`。
+安装本身**不启动**任何服务；Xray 在第一次成功提交后开始运行。
 
-`service.xml.tmpl` 不含部署路径：`@SERVICE_ID@`、`@SERVICE_NAME@`、`@SERVICE_DESCRIPTION@`、`@EXECUTABLE@`、`@ARGUMENTS@`、`@WORKING_DIRECTORY@`、`@LOG_PATH@`、`@LOG_MODE@`、`@LOG_SIZE_KB@`、`@LOG_KEEP_FILES@` 与 `@STOP_TIMEOUT@` 全部取自配置；`@XRAY_ASSET@` 是可选的环境项值，渲染 Xray 服务时填入资产目录，渲染 supervisor 时整行删除。渲染后仍残留占位符属于安装错误。
+## 所有权与初始化
 
-## 运行职责
-
-- `lib/apply.ps1` 是运行期 Xray 配置与 `state\applied.json` 的唯一写入方。`state\pending.json` 存在时它拒绝运行；事务失败时要么恢复上一份可用字节，要么留下明确的未确认状态。
-- `lib/supervisor.ps1` 在工作期间持有 `state\service-work.lock`；`state\apply.lock` 归 `apply.ps1` 所有，supervisor 遇到它时让位。
-- `platform/windows/reload.ps1` 重启 Xray 服务，并证明健康端口属于它的子进程，而不是无关监听者。
-- `lib/health.ps1` 只读：0 健康、2 已验证降级、1 失败、124 超时、125 前置条件不可用。
-- `lib/inbox.ps1` 在 apply 读取之前把 `.ready` bundle 复制进私有运行目录，记录这次 attempt，并只在得到终态结果后撤下标记。
+- `install-id` 与 `state\installed.manifest.json` 记录每个包对象：`path`、`sha256`、`mode`（SDDL，审计用）、`install_id`、`owner_class`（package/operator）、`file_id`（NTFS volume:index）。
+- `install.ps1` 不启动 Xray，不写运行期配置；首个 bundle 生成 `state\base-config.json`（`platform_prepare_base`）。它同样不启动 supervisor，安装结束会打印下一步 `Start-Service <supervisor>`；发布前必须按 `docs\INSTALL.md` 手动启动并确认 `Running`。
+- 服务名属于唯一一份安装，**冲突即拒绝**：同名服务已存在且包装器行不能证明归属（install-id、`sha256`、`file_id`）时，安装在任何写入之前报 `service X already exists and is not managed by this installation; remove it or choose another name` 并停止。本包没有接管路径；本安装已拥有的服务在重装/升级时重新指向当前包装器并重写故障恢复动作。已存在的 `state\base-config.json` 属设备数据，安装器不写、也不接管。
+- 卸载默认保留 `state\`、`inbox\`、`logs\` 与 `config\package.config.json`，只删除 `owner_class=package` 且 install-id、sha256、file_id 全部匹配的对象；其余保留并列出。两个服务由本安装创建，卸载前先核验其镜像在 `bin\` 内，再停止并 `sc delete`；镜像不在本包内则整次拒绝（退出码 6）。任一 `sc delete` 未确认时同样停在该步：包文件与 `state\installed.manifest.json` 全部保留，退出码 6，修好注册后重跑同一命令。卸载脚本必须从实际 `install_root` 执行，解包目录里的副本会以 `run the copy inside the install root` 报错。
 
 ## 退出码
 
-`install.ps1`：0 已安装或完全一致，1 拒绝且未写入任何内容。
-
-`upgrade.ps1`：0 升级完成，1 拒绝，2 已回滚并验证，3 回滚未确认（备份与两份 manifest 保留在 `state\upgrade-backup\`）。
-
-`apply.ps1`：0 已应用、applied-degraded、跳过或禁用；75 表示 apply 锁被占用（inbox 轮次把该 bundle 记为延后并重试）；其他为 1，并由 `state\last_result` 与 `state\last_error` 描述结果。未结算的 `state\pending.json` 同样阻止新的 apply，此时 supervisor 暂停自动工作而不是重试。
-
-`uninstall.ps1`：0 已删除或无可删除，1 拒绝。
+- `apply.ps1`：0 applied/applied-degraded/skipped/idle/guard-ok，1 failed，2 usage/参数状态，10 frozen 或对账拒绝，75 锁忙，76 锁不可用/state 缺失，78 state/回执写入失败。
+- `install.ps1`：0 已安装或完全一致，1 拒绝且未写入。
+- `upgrade.ps1`：0 成功，1 拒绝，2 已回滚并验证，3 回滚未确认。
+- `uninstall.ps1`：0 已删除或无可删除，1 拒绝，5 有受管文件被保留，6 服务镜像不在本包 `bin\` 内或 `sc delete` 未确认（未继续删除文件与安装记录）。
 
 ## 状态
 
-`status.ps1` 每行输出一个键；`-Json` 把同样的键输出为一个对象。键：`prefix`、`version`、`platform`、`device`、`config`、`config_file`、`state_dir`、`inbox_dir`、`log_dir`、`bin_dir`、`applied_version`、`applied_snapshot_id`、`last_result`、`last_error`、`health_port`、`pending`、`inbox_ready`、`inbox_attempted`、`supervisor_service`、`supervisor_state`、`xray_service`、`xray_state`、`lock_apply`、`lock_install`。
+`status.ps1` 输出：`prefix`、`version`、`platform`、`device`、`install_id`、`config`、`config_file`、`state_dir`、`inbox_dir`、`log_dir`、`bin_dir`、`base_config`、`active`、`applied_state`、`applied_snapshot_id`、`applied_gen`、`applied_result`、`last_good_snapshot`、`pending_attempt`、`pending_stage`、`freeze`、`last_result`、`last_error`、`inbox_committed`、`inbox_claimed`、`quarantine`、`supervisor_service`、`supervisor_state`、`xray_service`、`xray_state`、`lock_apply`、`lock_install`。
 
-## 无回归装置时的验证
+## 验证边界
 
-构建机上没有 PowerShell 宿主，因此交付以结构检查与模拟回放验证，而非实际执行：
-
-- 每个 `.ps1` 检查引号、花括号、圆括号与 here-string 是否配对；
-- 每个 jq 程序都编译一次（`jq -n -L lib/jq -f ...`），三个构建程序针对随包示例与 schema 实跑；
-- `config/package.config.schema.json` 与 `config/package.config.example.json` 都做校验，并比较两者的键集合（示例只允许省略 `install_root`）；
-- install、upgrade、status 使用的判定表用 Python 针对同样的键名与退出码回放。
-
-`docs/INSTALL.md` 列出真实主机仍须证明的项目：PowerShell 5.1 执行、WinSW 注册、ACL 生效以及一次端到端 apply。
+构建机没有 PowerShell 宿主，因此本包以结构测试验证，而不是实际执行：函数/参数/调用存在性、摘要向量（Python 独立实现）、schema/示例键树一致、XML 模板渲染、JSON 记录字段、旧协议残留、MANIFEST 完整性。`tests/run_windows_v11_tests.py` 会明确列出尚未验证的运行时项。真实主机仍须证明：PowerShell 5.1 执行、WinSW 注册、ACL/SDDL、文件 ID、服务子进程与连接归属、一次端到端 apply。

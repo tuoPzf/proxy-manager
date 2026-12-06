@@ -22,6 +22,33 @@
     },
     "object_array": {"type": "array", "items": {"type": "object"}},
     "absolute_path": {"type": "string", "pattern": "^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\[^/\\\\]+[/\\\\][^/\\\\]+)[^\\x00-\\x1f]*$"},
+    "relay_params": {
+      "title": "Resolved relay (second hop) parameters",
+      "description": "Injected by the controller from its private relay.profiles entry. The device does no lookup, so every field is present and complete; the profile name itself never appears here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "protocol", "method", "password", "network"],
+      "properties": {
+        "host": {"type": "string", "minLength": 1, "maxLength": 253},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "protocol": {"enum": ["shadowsocks"]},
+        "method": {"enum": ["2022-blake3-aes-256-gcm"]},
+        "password": {"type": "string", "minLength": 44, "maxLength": 44, "pattern": "^[A-Za-z0-9+/]{43}=$"},
+        "network": {"enum": ["tcp"]}
+      }
+    },
+    "pool_relay": {
+      "title": "Per-device, per-pool relay switch",
+      "description": "Absent means off. In the controller inventory an enabled entry names a private profile; in a published bundle the controller has replaced that reference with the resolved relay object. The validator rejects an enabled entry that carries neither.",
+      "type": "object",
+      "required": ["enabled"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "profile": {"type": "string", "minLength": 1, "maxLength": 64},
+        "relay": {"$ref": "#/definitions/relay_params"}
+      }
+    },
     "device": {
       "type": "object",
       "required": ["id", "platform", "transport", "commands", "paths", "health_port"],
@@ -31,12 +58,18 @@
         "enabled": {"type": "boolean", "default": true},
         "transport": {
           "type": "object",
-          "required": ["method", "host"],
+          "required": ["method", "host", "port", "user", "key", "privilege"],
           "properties": {
-            "method": {"enum": ["ansible", "ssh", "winrm", "local"]},
-            "host": {"type": "string", "minLength": 1},
-            "connect": {"description": "Additional connection parameters without credentials."}
-          }
+            "method": {"enum": ["ssh"]},
+            "host": {"type": "string", "minLength": 1, "maxLength": 253},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "user": {"type": "string", "minLength": 1, "maxLength": 64},
+            "key": {"$ref": "#/definitions/absolute_path"},
+            "privilege": {"enum": ["none", "sudo", "su", "admin"]},
+            "sudo": {"type": "boolean"},
+            "proxy_command": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
         },
         "commands": {
           "type": "object",
@@ -48,14 +81,20 @@
         },
         "paths": {
           "type": "object",
-          "required": ["config", "state", "package"],
+          "required": ["config", "state", "package", "jq"],
+          "additionalProperties": false,
           "properties": {
             "config": {"$ref": "#/definitions/absolute_path"},
             "state": {"$ref": "#/definitions/absolute_path"},
-            "package": {"$ref": "#/definitions/absolute_path"}
+            "package": {"$ref": "#/definitions/absolute_path"},
+            "jq": {"$ref": "#/definitions/absolute_path"}
           }
         },
         "health_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "pool_relays": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/definitions/pool_relay"}
+        },
         "owner_rules": {
           "oneOf": [{"$ref": "#/definitions/object_array"}, {"$ref": "#/definitions/relative_ref"}]
         },

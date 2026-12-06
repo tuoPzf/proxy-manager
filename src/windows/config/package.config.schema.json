@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "package.config.schema.json",
   "title": "proxy-package Windows configuration keys",
-  "description": "Documents every key lib/paths.ps1 accepts in config/package.config.json. The property tree below is the drift reference: install.ps1 (through Get-Package) rejects an unknown key, and the delivery tests compare this tree against the defaults table in lib/paths.ps1. Values in package.config.example.json are the shipped defaults; none of them is a compiled-in path. install_root is optional: when absent it is derived from [Environment]::GetFolderPath('CommonApplicationData') + '\\proxy-package', so any drive letter or prefix works without a code change.",
+  "description": "Documents every key lib/paths.ps1 accepts in config/package.config.json. The property tree below is the drift reference: install.ps1 (through Get-Package) rejects an unknown key, and the delivery tests compare this tree against the defaults table in lib/paths.ps1. Values in package.config.example.json are the shipped defaults; none of them is a compiled-in path. install_root is optional: when absent it is derived from [Environment]::GetFolderPath('CommonApplicationData') + '\\proxy-manager', so any drive letter or prefix works without a code change.",
   "type": "object",
   "additionalProperties": false,
   "required": ["device"],
@@ -29,7 +29,7 @@
     "schema_version": {"type": "integer", "const": 1, "description": "Optional format marker; only 1 is accepted."},
     "install_root": {
       "$ref": "#/definitions/path",
-      "description": "Absolute install root. Optional; default is the CommonApplicationData folder plus '\\proxy-package'. Must not be a drive root or a system directory."
+      "description": "Absolute install root. Optional; default is the CommonApplicationData folder plus '\\proxy-manager'. Must not be a drive root or a system directory."
     },
     "device": {
       "type": "object",
@@ -56,7 +56,7 @@
         "logs": {"$ref": "#/definitions/path", "description": "WinSW service log directory."},
         "bin": {"$ref": "#/definitions/path", "description": "Directory holding the WinSW wrappers and their XML."},
         "lib": {"$ref": "#/definitions/path", "description": "Directory holding lib/*.ps1 and lib/jq."},
-        "platform": {"$ref": "#/definitions/path", "description": "Platform adapter directory (reload.ps1, service.xml.tmpl)."}
+        "platform": {"$ref": "#/definitions/path", "description": "Platform adapter directory (v11-hooks.ps1, service.xml.tmpl)."}
       }
     },
     "binaries": {
@@ -97,6 +97,7 @@
         "log_size_kb": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 1048576},
         "log_keep": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 100},
         "stop_timeout": {"type": "string", "x-kind": "timeout", "pattern": "^[0-9]{1,5} (sec|min)$", "description": "WinSW <stoptimeout>, for example '15 sec'."},
+        "start_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 10, "maximum": 900, "description": "How long a restart/stop may take before the transaction treats it as unconfirmed."},
         "recovery_actions": {"type": "string", "x-kind": "actions", "pattern": "^[a-z]+/[0-9]{1,7}(/[a-z]+/[0-9]{1,7})*$", "description": "sc failure actions list, for example 'restart/30000/restart/120000'."},
         "recovery_reset_seconds": {"type": "integer", "x-kind": "int", "minimum": 0, "maximum": 2592000}
       }
@@ -107,8 +108,7 @@
       "properties": {
         "poll_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 300},
         "health_interval_seconds": {"type": "integer", "x-kind": "int", "minimum": 30, "maximum": 86400},
-        "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 5, "maximum": 3600},
-        "reload_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 5, "maximum": 3600}
+        "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 5, "maximum": 3600}
       }
     },
     "apply": {
@@ -116,14 +116,9 @@
       "additionalProperties": false,
       "properties": {
         "jq_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 5000, "maximum": 600000},
-        "settle_seconds": {"type": "integer", "x-kind": "int", "minimum": 0, "maximum": 600, "description": "Wait between installing a candidate and probing it; the observatory needs its first probe."},
         "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 600},
         "health_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
-        "reload_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
-        "xray_test_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
-        "sample_timeout_base_ms": {"type": "integer", "x-kind": "int", "minimum": 60000, "maximum": 10800000},
-        "sample_timeout_per_node_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 600000},
-        "sample_timeout_max_ms": {"type": "integer", "x-kind": "int", "minimum": 60000, "maximum": 21600000}
+        "xray_test_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000}
       }
     },
     "health": {
@@ -136,30 +131,11 @@
         "latency_codes": {"type": "array", "x-kind": "codes", "minItems": 1, "items": {"type": "integer", "minimum": 100, "maximum": 599}}
       }
     },
-    "sample": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "port_window_start": {"type": "integer", "x-kind": "int", "minimum": 1024, "maximum": 65535},
-        "port_window_end": {"type": "integer", "x-kind": "int", "minimum": 1025, "maximum": 65536},
-        "latency_attempts": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 10},
-        "latency_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 120},
-        "download_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 300},
-        "site_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 120},
-        "ready_attempts": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 200},
-        "ready_interval_ms": {"type": "integer", "x-kind": "int", "minimum": 10, "maximum": 5000}
-      }
-    },
     "inbox": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "files": {"type": "array", "x-kind": "files", "minItems": 1, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.json$"}},
-        "ready_marker": {"type": "string", "x-kind": "marker", "pattern": "^\\.[A-Za-z0-9_-]{1,63}$"},
-        "attempted_marker": {"type": "string", "x-kind": "marker", "pattern": "^\\.[A-Za-z0-9_-]{1,63}$"},
-        "lock_file": {"$ref": "#/definitions/filename"},
         "apply_lock_file": {"$ref": "#/definitions/filename"},
-        "work_lock_file": {"$ref": "#/definitions/filename"},
         "max_entries": {"type": "integer", "x-kind": "int", "minimum": 8, "maximum": 65536},
         "max_bytes": {"type": "integer", "x-kind": "int", "minimum": 1048576, "maximum": 1073741824}
       }

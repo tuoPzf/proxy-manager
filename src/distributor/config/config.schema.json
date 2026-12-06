@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "proxy-distributor configuration",
-  "description": "Host-specific values for one installation. Every key is required: there is no code-side fallback, so an absent key or a typo fails validation instead of silently taking a default. config/config.example.json is the complete starting point.",
+  "description": "Host-specific values for one installation. Every key is required except the optional receipt-poll/timeout tuning keys (controller.receipt_poll_*, transport.ssh.command_timeout), which fall back to the shipped defaults when absent: there is no code-side fallback for the rest, so an absent key or a typo fails validation instead of silently taking a default. config/config.example.json is the complete starting point.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -56,12 +56,14 @@
     "controller": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["parallel", "wait_apply", "lock_name", "old_writer_units", "devices_file", "rules_file"],
+      "required": ["parallel", "wait_apply", "lock_name", "devices_file", "rules_file"],
       "properties": {
         "parallel": {"type": "integer", "minimum": 1, "maximum": 3},
         "wait_apply": {"type": "integer", "minimum": 0},
+        "receipt_poll_min": {"type": "number", "minimum": 0, "maximum": 60},
+        "receipt_poll_max": {"type": "number", "minimum": 0, "maximum": 600},
+        "receipt_poll_jitter": {"type": "number", "minimum": 0, "maximum": 1},
         "lock_name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
-        "old_writer_units": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@:-]*$"}},
         "devices_file": {"type": "string", "minLength": 1},
         "rules_file": {"type": "string", "minLength": 1}
       }
@@ -107,6 +109,7 @@
           "properties": {
             "known_hosts": {"type": "string", "minLength": 1},
             "connect_timeout": {"type": "integer", "minimum": 1, "maximum": 600},
+            "command_timeout": {"type": "integer", "minimum": 1, "maximum": 3600},
             "strict_host_key": {"enum": ["yes", "no", "accept-new"]}
           }
         }
@@ -143,18 +146,31 @@
         "windows": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["package_root", "stage_prefix", "backup_prefix", "publisher_prefix", "contract_file"],
+          "required": ["package_root", "stage_prefix", "backup_prefix", "publisher_prefix", "contract_file", "jq"],
           "properties": {
             "package_root": {"type": "string", "minLength": 1},
             "stage_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
             "backup_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
             "publisher_prefix": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,32}$"},
-            "contract_file": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"}
+            "contract_file": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"},
+            "jq": {"type": "string", "minLength": 3, "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+[\\\\/][^\\\\/]+)"}
           }
         }
       }
     },
     "local_temp": {"type": "string", "minLength": 1, "pattern": "^/"},
+    "relay": {
+      "description": "Private relay (second-hop) profiles. Optional: an installation without any relay pool keeps no such block. Devices only name a profile; the controller resolves it into full parameters before publishing, so credentials never leave this file and never reach a device that did not enable that pool.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profiles"],
+      "properties": {
+        "profiles": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/definitions/relay_profile"}
+        }
+      }
+    },
     "snapshot": {
       "type": "object",
       "additionalProperties": false,
@@ -170,6 +186,21 @@
     "systemd_time": {
       "type": "string",
       "pattern": "^[0-9]+(\\.[0-9]+)?(us|ms|s|min|m|h|d|w)?$"
+    },
+    "relay_profile": {
+      "title": "One private relay endpoint",
+      "description": "First version：Shadowsocks-2022 over TCP only, no domain and no certificate required. host is an address, never a profile name; port is the relay's listening port.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "protocol", "method", "password", "network"],
+      "properties": {
+        "host": {"type": "string", "minLength": 1, "maxLength": 253},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "protocol": {"enum": ["shadowsocks"]},
+        "method": {"enum": ["2022-blake3-aes-256-gcm"]},
+        "password": {"type": "string", "minLength": 44, "maxLength": 44, "pattern": "^[A-Za-z0-9+/]{43}=$"},
+        "network": {"enum": ["tcp"]}
+      }
     },
     "egress": {
       "description": "How the fetch stage reaches the subscription host. Mode none goes direct; socks5 and http require host and port.",

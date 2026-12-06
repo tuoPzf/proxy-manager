@@ -1,235 +1,219 @@
-# 安装
+# Android 安装与验收（v1.1）
 
-在一台已 root、带 Magisk 的 Android 设备上从零安装设备端包。以下命令都在 `su` shell 中执行。
+## 0. 六包 + 一个订阅 URL
 
-## 1. 包清单与安装顺序
+整套交付是三个设备包（Linux、Android、Windows）、一个控制端包、一个中转（relay）包和一个订阅出口（egress）包。业务输入只有控制端安装时的订阅 URL 与 `--device` 清单；本包不含订阅地址，也不出网拉订阅。控制端采样后把快照通过 `ssh`/`scp` 发布到手机收件箱，本包只负责领取、校验、生成运行代并切换 Xray。手机需要能通过 SSH 登录，并已安装本包。relay 独立安装在中转 VPS 上，egress 安装在控制端本机为订阅拉取提供回环 SOCKS5，两者都不参与设备发布。
 
-四个归档由同一份源码树构建，归档名就是解开后的目录名。
+## 1. 准备配置
 
-| 归档名 | 解压目录 | 角色 | 安装在哪台机器 |
-| --- | --- | --- | --- |
-| `proxy-agent-linux-1.0.0.tar.gz` | `proxy-agent-linux-1.0.0/` | 设备包（agent） | Linux 设备 |
-| `proxy-agent-android-1.0.0.tar.gz` | `proxy-agent-android-1.0.0/` | 设备包（agent） | Android 设备 |
-| `proxy-agent-windows-1.0.0.zip` | `proxy-agent-windows-1.0.0/` | 设备包（agent） | Windows 设备 |
-| `proxy-distributor-1.0.0.tar.gz` | `proxy-distributor-1.0.0/` | 控制端 | 控制端主机 |
+从 `config/android.conf.example` 复制为 root 所有、0600 的
+`PREFIX/config/android.conf`。所有路径必须绝对，`PREFIX`、`STATE_DIR`、`INBOX_DIR`、
+`LOG_DIR` 必须位于 `PHONE_ROOT` 下。`BUSYBOX_BIN` 必须指向可执行的 BusyBox；`SYSTEM_BIN`
+是 `/system/bin`；`XRAY_BIN`、`JQ_BIN` 由包发布或由操作者提供。
 
-安装顺序固定：先装三个 agent 包，最后装 `proxy-distributor`。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
+示例不带任何设备专属假设：`EXEMPT_UIDS` 默认只有系统 uid 段 `0-9999`，应用 uid 因设备而异，
+需在目标机上用 `pm list packages -U`（或 `adb shell pm list packages -U`）查出后自行追加；
+`SSHD_BIN`/`SSHD_CONFIG`/`SSHD_LIB` 是保留键：仅为让已有配置继续通过严格解析而保留，当前版本
+不监督、不启动、不停止也不向 sshd 发信号，路径存在与否都不影响运行（示例给的是中性占位路径）。
 
-控制端不需要 Ansible：它只用 `ssh` 与 `scp` 连设备，凭据是一对本机私钥/设备 `authorized_keys`，`known_hosts` 里要有每台设备的主机键（首次连接先核对指纹），目标端要给出 sudo 或 root 直接执行的规则（发布、取锁与 `bin/apply.sh` 都需要 root 权限）。
+## 2. 安装
 
-四个归档里三个设备包都自带二进制与 geo 数据，因此归档与安装占用如下（十进制近似值，`--without-binaries` 时安装占用回落为纯代码）：
-
-| 包 | 归档 | 解压后安装占用 |
-| --- | --- | --- |
-| `proxy-agent-linux-1.0.0.tar.gz` | ≈41 MB | ≈126 MB |
-| `proxy-agent-android-1.0.0.tar.gz` | ≈21 MB | ≈66 MB |
-| `proxy-agent-windows-1.0.0.zip` | ≈29 MB | ≈81 MB |
-
-二进制版本与许可证见包根 `THIRD-PARTY-LICENSES.md`：Xray-core（MPL-2.0）、jq（MIT）、curl（MIT）、WinSW（MIT，仅 Windows 包使用）。
-
-## 2. 前置条件
-
-本包不安装 Magisk、不安装 BusyBox，也不编译 Xray（xray/jq 与 geo 数据随包交付）；也不改 SELinux 策略。以下条件必须自己先满足。
-
-### 2.1 root 与 SELinux
-
-- 所有入口都调用 `require_root`，非 uid 0 直接拒绝；`/data/adb` 必须可写。
-- SELinux 处于 `enforcing` 时，本包不写 sepolicy、不调 `magiskpolicy`。guard 必须在 Magisk 的 su 域（通常是 `u:r:magisk:s0`）里执行，该域已被 Magisk 放开 `iptables`/`ip`/`sysctl` 与绑定 socket 的权限。换成受限域时数据面会以 EPERM 失败，`logs/guard.log` 里是 `transparent data plane ... failed`，`dmesg | grep avc` 能看到拒绝记录——这是环境问题，包内无法兜住。
-
-先做只读确认，全部有输出再继续：
-
-```
-su -c 'id -u; getenforce'
-su -c 'iptables -t nat -L -n >/dev/null && echo iptables-ok'
-su -c 'ip6tables -t nat -L -n >/dev/null && echo ip6tables-ok'
-su -c 'sysctl net.ipv4.conf.all.route_localnet'
-su -c 'ip rule show'
+```sh
+sh bin/install.sh --device PHONE_ID                 # 使用包内 config/android.conf.example
+sh bin/install.sh --config /path/android.conf --device PHONE_ID
 ```
 
-### 2.2 BusyBox applet
+省略 `--config` 时，安装器把包内示例作为默认值渲染到 `PREFIX/config/android.conf`（0600）；显式 `--config` 仍然优先。
 
-Magisk BusyBox 提供全部 shell 工具（本包不依赖 toybox 之外的实现，`system/bin` 的 toybox 只用于 `iptables`/`ip`/`sysctl` 这类系统工具）。运行期实际用到的 applet：
+可用参数：
 
-```
-awk cat chgrp chmod chown cmp cp cut date dirname find flock grep head id
-mkdir mktemp mv readlink realpath rm rmdir sed setsid sha256sum sleep sort
-stat sync tail timeout tr wc
-```
+- `--with-binaries`（默认）/ `--without-binaries`：是否发布 `vendor/android/arm64`；
+- `--replace-binaries`：允许覆盖与包内字节不同的已有 Xray/jq/geo；
+- `--adopt-base`：已有 base 配置时备份并登记为 adopted；
+- `--no-base`：不生成 base 配置（首次仍建议默认生成）；
+- `--prefix DIR`：必须与配置中的 `PREFIX` 一致；
+- `--gray`：灰阶安装（需同时给 `--prefix DIR`）。只把包、状态身份、base 配置和
+  `installed.manifest` 落到指定目录，并跑一次 `xray run -test`；**不写 service.d 钩子、
+  不碰防火墙、不启动任何进程**。灰阶下发布的是按该目录重定路径的配置副本，
+  所以 `PREFIX/bin/uninstall.sh` 清理的正是这棵树。`SERVICE_D_DIR`/`HOOK_NAME`
+  与防火墙基线在灰阶下不生效。
+  灰阶目录必须与线上安装完全隔离：在写任何文件之前，安装器就拒绝与配置的
+  `PREFIX`/`STATE_DIR`/`INBOX_DIR`/`LOG_DIR`（以及 `PREFIX/bin`、已安装的包根）
+  相等、位于其内部或位于其上级的 `--prefix`，拒绝已存在但没有 `state/gray` 标记的目录，
+  并拒绝与 `--no-base` 同时使用。
 
-`bin/install.sh` 会枚举 `bb --list` 并强制检查其中一部分，还会对 `mv -nT`、`mv -fT`、`flock -n`、`setsid`、`timeout -k`、`stat -c`、`mktemp -d` 做能力自检（applet 存在但选项被裁剪也算失败），任何一项缺失都拒绝安装并打印 `tool capability check failed: <项>`。
+安装步骤：
 
-```
-su -c '/data/adb/magisk/busybox --list | grep -x -e flock -e setsid -e timeout -e sha256sum -e realpath'
-```
+1. 校验包 `MANIFEST.sha256`，拒绝清单外文件；
+2. 校验配置 key 集与 schema 一致；
+3. 锁能力证明（在任何写入之前）：在 `STATE_DIR`（已存在时）或其最近的存在上级目录上证明 `flock` 能真正互斥；不成立就以 **76** 退出，此时包树、状态目录与 payload 都还未创建；
+4. 预检（唯一的写入是创建状态目录与一个私有探针目录）：设备 id、payload 目标、二进制目标、base、service.d 钩子、`sync` 能力；探针只写在 `state/.tmp-sync.*`（灰阶写在调用方 `TMPDIR`），结束后删除，绝不写 `PHONE_ROOT` 本身；
+5. 预检证明的 `sync` 结论写 `state/sync-mode`；随后在 `state/apply.lock` 的 kernel flock 下写 `install-id`、`params`；
+6. 逐文件发布并记录 `sha mode path install_id owner_class dev:ino`；
+7. 无 base 时用 `core/base-config.jq` 生成，先 `xray run -test` 通过再发布；
+8. 记录防火墙基线 `state/firewall-baseline.json`（见 §4）；
+9. 渲染 service.d 钩子；不启动任何进程。
 
-### 2.3 Xray 二进制与 geo 数据
+安装成功后 `state/installed.manifest` 是卸载的唯一依据。
 
-二进制随包交付，不需要下载：`vendor/android/arm64/` 已含 `xray`、`jq`、`geoip.dat`、`geosite.dat`。`bin/install.sh` 默认把它们安装到 `XRAY_BIN`、`JQ_BIN` 与 `XRAY_ASSET_DIR`；目标已存在不同内容时默认拒绝，`--replace-binaries` 覆盖，`--without-binaries` 回到只用手工放置的二进制。
+## 3. 首次验收
 
-- 版本：包内副本对应上游 `XTLS/Xray-core` 的正式 release（Android arm64 构建）与 `jqlang/jq` 的 arm64 构建，具体版本记录在 `THIRD-PARTY-LICENSES.md`（Xray-core MPL-2.0、jq MIT）。
-- 校验：安装器对包内 xray 做可执行位、ELF 与 `xray version` 自检，落位后仍可用下面命令复核：
-
-```
-su -c 'sha256sum /data/adb/phone-services/proxy/xray'
-su -c '/data/adb/phone-services/proxy/xray version'   # 首行形如 Xray <version> ...
-```
-
-- 位置：二进制与 `geoip.dat`、`geosite.dat` 放在**同一个目录**（默认 `/data/adb/phone-services/proxy/`）。`XRAY_ASSET_DIR` 就是 `XRAY_BIN` 的所在目录；`lib/paths.sh` 据此导出 `XRAY_LOCATION_ASSET`，`bin/apply.sh` 的 `xray run -test`、`reload.sh` 启动的 `xray run` 与 `seed-base.sh` 的自检都在该环境里执行。
-- geo 数据：`geoip.dat`/`geosite.dat` 随包交付，同样用 sha256 比对。本包自己生成的规则只用字面 domain/IP 列表，不引用 `geoip:`/`geosite:`；这两个文件只有在 base config 或 owner 规则里出现 geo 类别时才必需。缺文件不会被静默忽略：`seed-base.sh` 的 `xray run -test` 不通过就不会生成 base config。
-
-### 2.4 其余二进制与系统工具
-
-- `jq` 二进制随包交付（默认 `/data/adb/phone-services/bin/jq`），装完自检：
-
-```
-su -c '/data/adb/phone-services/bin/jq --version'
-```
-
-- 手机 sshd（可选）：二进制、配置与库目录已由手机自己的方案提供。本包只按配置拉起它，从不改写 `sshd_config`；端口取配置键 `SSHD_PORT`，留空时取 `sshd_config` 的 `Port`，两者都拿不到就记 `sshd=port-unknown` 并且不拉起（不会猜端口）。
-- `system/bin` 中必须有 `sh`、`ss`、`curl`、`iptables`、`ip6tables`、`ip`、`sysctl`；安装器逐个检查。
-
-## 3. 放置与校验
-
-本文只讲 Android 设备包。把 `proxy-agent-android-1.0.0.tar.gz` 解到 `PREFIX` 之外的任意目录，例如：
-
-```
-tar -xzf proxy-agent-android-1.0.0.tar.gz -C /data/local/tmp
-cd /data/local/tmp/proxy-agent-android-1.0.0
+```sh
+sh PREFIX/bin/install.sh --config PREFIX/config/android.conf --device PHONE_ID
+# 控制端把 snapshot.json devices.json rules.json run.json + bundle.json 发布到
+# PREFIX/inbox/bundle-<snapshot>-<attempt>/，bundle.json 最后落盘
+sh PREFIX/bin/apply.sh --published
+sh PREFIX/bin/status.sh
 ```
 
-`MANIFEST.sha256` 每行是 `sha256 权限 相对路径`，列出全部 payload；`bin/install.sh` 逐个校验内容与权限，并拒绝 manifest 未列出的文件。它和 `sha256sum -c` 的单字段格式不同，用 `bin/install.sh` 校验即可。
+期望：
 
-## 4. 配置
+- `state/generations/<gen>/config.json` 为 0400 root；
+- `state/xray.stat` 的 pid/starttime/config 与 `state/active` 一致；
+- `cat /proc/<pid>/cmdline` 恰好是 `<xray> run -config <gen>/config.json`；
+- 健康端口是本进程的 LISTEN socket（`/proc/<pid>/net/tcp{,6}` + fd）；
+- `status.sh` 的 `xray=running`、`applied_result=applied|applied-degraded`。
 
+## 4. 守护
+
+service.d 钩子（`@SYSTEM_BIN@/sh @PREFIX@/platform/android/guard.sh --supervise`）在
+开机 late_start 执行。Android 没有 apply timer，所以 guard 每个 tick 先看一眼 inbox：
+有已提交 bundle（`bundle-*/bundle.json`）且场景干净（无 `pending.json`、`claim.json`、
+`freeze`）时，用 `bin/apply.sh --published` 跑一次正常事务（领取、测量、生成、切换、
+重启、提交回执）；锁被现有事务占用（75/76）就跳过本 tick，失败只写一条
+`state/attention`（`inbox-apply-failed`），不循环重试。随后同一 tick 再做一次健康观察，
+观察之后，仍在同一把事务锁内调用 `platform_guard` 检查透明代理面：
+`firewall.sh status` 不是 `FW ok` 时执行 `firewall.sh ensure` 修复，修复失败只追加
+`state/attention`（`firewall-drift-unrepaired`），不影响本 tick 的健康结论。
+
+观察失败时，同一 tick 再调一次 `core/apply-v11.sh --guard-repair`（同样持事务锁）：
+先对 active 代跑 `platform_verify`，通过就结束；不通过才用 `platform_restart` 重启
+**同一代**并再次验证。它不改 `active`/`applied`、不写回执、不领取任务；没有 active 代、
+freeze、pending/claim 场景或锁忙/锁不可用时都不自愈。重启前还要求场景一致：
+`applied.json` 必须存在且可读、其 `gen` 必须等于 `active`、该代的 `meta.json` 必须仍与
+`config.json` 字节对应；任一不符只写 `state/attention`
+（`guard-repair:applied-missing` / `applied-mismatch` / `generation-unverified`），不重启。
+修复成功记 `state/guard-repair.log`，仍失败写 `state/attention`
+（`guard-repair:verify-failed` 等）并以非零退出。重启前的进程身份（pid+starttime+argv）
+由 `platform_restart` 校验。
+
+透明代理面的接管有基线门禁，`platform_restart` 与 `platform_guard` 两条会跑 `ensure` 的
+路径（以及 `--guard-repair` 重启走的那条）都要先过同一道门禁：安装时把
+`iptables`/`ip rule`/`ip route`/sysctl/豁免集合导出为
+`state/firewall-baseline.json`（任一工具读取失败即安装失败，绝不把"读不到"记成"没有"）。
+没有 `state/firewall-plane`（本包尚未拥有规则面）时，先跑
+`firewall-baseline.sh --check`，与基线不一致就拒绝 `ensure` 并写 `state/attention`
+（`firewall-baseline-drift`），无基线时同样拒绝（`firewall-baseline-missing`，没有配置豁免项），
+读取失败写 `firewall-probe-failed`。有 `pending.json`/`claim.json` 打开时不改规则，只写
+`firewall-transaction-open`——每个打开的场景对象都必须属于该次事务（引擎导出的
+`V11_TXN_ATTEMPT`），只有其中一个不属于也一样拒绝。接管后规则归本包：`apply` 完成时
+把当时的规则面记进 `state/firewall-plane-baseline.json`，并在 `state/firewall-plane`
+写入该抓取的摘要；此后每次 `ensure` 前都重新校验标记：`schema` 必须是 2，
+`baseline_sha256`/`plane_sha256`/`chains_sha256` 三个摘要必须齐全，参考抓取与基线文件的
+现算摘要必须与记录一致，托管链摘要还必须用参考抓取重算后一致（防止抓取被就地改写后只改
+`plane_sha256`）。`platform_guard` 现采现比，只判本包自有的对象（`firewall-baseline.sh
+--check-owned`）：5 条链（v4 nat 的 `PH_BG_NAT`、v4/v6 mangle 的
+`PH_BG_OUT`/`PH_BG_PRE`，按有序内容、存在性与重复数量）、5 条入口跳转（必须在对应链第 1
+条且只有一条）、`plane.priority` 之前的所有 `ip rule`（按完整文本、顺序与数量比较：
+优先级更小的规则可能在我们的查表前终止路由）、`plane.priority` 上唯一一条规则（文本必须
+精确等于 `from all fwmark <mark> lookup <table>`，且 `fwmark`/`lookup` 相符）、专用表的
+完整路由集合（必须保留终止性 `local default dev lo`，且不得有 `throw`）、两个 sysctl、
+豁免集合与 IPv6 状态。比较前两边都要先过这些不变量：基线自身不满足就返回 2（坏基线不能
+放行），实时不满足就是 `firewall-owned-drift`。任一项变化都写
+`state/attention`（`firewall-owned-drift`）且不执行 `ensure`；采集不可读或无法判定写
+`firewall-probe-failed` 并拒绝。其它链、优先级更高的 `ip rule`、其它表（netd/厂商规则）
+的变化不再阻塞切换，只在 `firewall.log` 留一行诊断；接管前的 `--check` 仍比较整份规则面。
+这些判据只保证抓包平面自身的路由/打标/捕获不变量成立，不声称整机防火墙语义不变：自有链
+`RETURN` 后的同 hook 规则、其它表或其它 hook 仍可能影响流量。标记不合法、
+参考抓取被改动、托管链摘要不符、抓取失败分别记 `firewall-plane-unverified`、
+`firewall-plane-reference-changed`、`firewall-plane-chains-mismatch`、
+`firewall-probe-failed`。
+
+### 4.1 每个 tick 的开销
+
+一个 tick 只抓一次规则面快照。`--check-owned` 判完自己那份对象后，把这次抓取的字节用
+`--capture-out` 落到 `TMPDIR` 下的临时文件，供非门禁的 `--check-managed` 用 `--live`
+直接读取并分类，不再把厂商链、`ip rule`、路由表和 sysctl 重读一遍（此前每 tick 两次
+assemble，是手机整夜发热的可优化项）。门禁判据没有变：`--check-owned` 仍然每个 tick
+现采现比，自有对象漂移仍立即写 `state/attention`（`firewall-owned-drift`）并拒绝
+`ensure`；`firewall.sh status` 不是 `FW ok` 时仍立即 `ensure` 修复。
+
+进程数与体积无关，按表读取：`firewall-baseline.sh` 的每次 capture 从"每链一次
+`iptables -S <chain>`"（v4 mangle/nat + v6 mangle 共 20+7+20 条链）改为"每表一次
+`iptables -S -t <table>`"，在同一个 jq 进程里切分链、跟随 `-j/-g` 闭包。抓取对象仍是
+旧版逐链输出的逐字节结果（同样的链头、`rc`、`present/absent`、`count`、有序 `lines`），
+`schema` 保持 1，旧基线可直接与新采集比较，不需要迁移标记。`firewall.sh status` 的
+`check_family` 同样改为每表一次 dump，在单个 awk 进程里按链、按字段判定全部期望规则
+（含地址/mark 的规范化）；缺规则、改字段、缺链、dump 失败仍然一律 `FW drift`，不做
+"无需修复"的猜测。
+
+判定结果按"表 dump 的 sha256 + 期望集合签名"缓存在
+`state/firewall-check-<family>-<table>.cache`（0600，原子替换，TTL 30 秒）。记录带判定
+逻辑版本（`FW_CHECK_VERSION`）和覆盖整条记录的 sha256 校验行；版本不符、记录被截断/
+多出字段/改动判定或校验、签名不符或过期都按未命中处理并立即重算，只有完整且版本一致
+的记录才会被复用。缓存写入失败只退化为每次重算，不影响判据。测试夹具里一个健康 tick 的
+`iptables` 调用从 status 的 43 次 + capture 的 17 次降到 3 + 3 次（再加 `_pdm_absent` 的
+3 次冷启动探测，共 9 次）。
+
+`firewall.sh status` 的判定边界要说准：它只回答"本包列出的每条期望规则是否存在于对应
+链，且字段匹配"（缺规则、改字段、缺链即 drift），并不是对整张表逐条执行 `iptables -C`
+的全面等价检查——它不校验规则顺序，不发现额外规则，也不统计重复。顺序、额外规则和重复
+数量由 `platform_guard` 的 owned capture（`firewall-baseline.sh --check-owned`）与
+`state/firewall-plane-baseline.json` 的 diff 负责（见 §4）。IPv6 的记录状态同样按三态
+处理：`on` 才检查 v6，`off` 跳过；记录缺失时只有明确读到 v6 链不存在才跳过，dump
+失败/为空/不可解析或记录损坏都记 `v6-unknown` drift，交给 `ensure` 修复并重新记录。
+
+`--check-managed` 的结论只是 `firewall.log` 里的一行诊断（不参与门禁），因此默认降频为
+每 `GUARD_MANAGED_EVERY` 个 tick 一次（默认 10 个 tick，`GUARD_TICK=30` 时约 5 分钟；
+`1` = 每个 tick，恢复旧行为）。计数保存在 `state/guard-managed-sample`，因为每个 tick
+都是新进程；`ensure` 修复成功后计数清零，下一个 tick 立即采样。非采样 tick 只在每个
+采样间隔的**第一个** tick 往 `firewall.log` 追加一行
+`drift: not sampled this tick`（每 tick 都写会让日志按 tick 节奏增长），不写
+`state/attention`：这是正常的降频状态，不是需要人工处理的事件。
+
+健康探测同样分频。本机存活证明（pid、starttime、`/proc/<pid>/cmdline`、监听端口在
+该 pid 网络命名空间里的 socket inode）每个 tick 都跑，不降频；外站 204 探测由
+`HEALTH_EXTERNAL_EVERY` 控制（默认 300 秒，`0` = 每个 tick）。失败后按
+60 → 120 → 300 秒退避（300 秒封顶），成功、active 代变更或重启（`platform_restart`
+/ `platform_stop` 会删掉记录）立即重置并在下一个 tick 重探。记录在
+`state/health-external`（`gen`/`next`/`delay`/`last`），只有 guard tick
+（`V11_HEALTH_SAMPLE=1`，仅在 `--guard` 那一层导出）会用它：正常事务
+（apply/回滚/dedupe）仍然每次现探，因为那里的结论决定 `applied` 还是
+`applied-degraded`。`platform_healthy`（`status.sh` 一类的只读观察）保持现探、不写状态。
+
+```sh
+# 降频键（都可省略，省略即用括号里的默认值）
+GUARD_MANAGED_EVERY=10   # 非门禁漂移诊断每 N 个 tick 一次（1 = 每 tick）
+HEALTH_EXTERNAL_EVERY=300  # 外站 204 探测间隔秒数（0 = 每 tick）
 ```
-cp config/android.conf.example /data/local/tmp/android.conf
-chmod 600 /data/local/tmp/android.conf
+
+事务由 `bin/apply.sh` 或控制端调用执行。
+
+如需手工检查一个 tick：
+
+```sh
+sh PREFIX/platform/android/guard.sh --tick 30 --once
 ```
 
-按本机实际路径修改：
+## 5. 发布协议
 
-- `PHONE_ROOT`、`PREFIX`、`STATE_DIR`、`INBOX_DIR`、`LOG_DIR`：后四个必须在 `PHONE_ROOT` 之下；
-- `XRAY_BIN`、`JQ_BIN`、`BUSYBOX_BIN`、`SYSTEM_BIN`；
-- `SERVICE_D_DIR`（Magisk 为 `/data/adb/service.d`）与 `HOOK_NAME`；
-- `SSHD_BIN`、`SSHD_CONFIG`、`SSHD_LIB`、`SSHD_PORT`：后一个可留空，空表示读 `sshd_config` 里的 `Port`；声明了就优先用它。两者都拿不到端口时 guard 记 `sshd=port-unknown` 且不拉起 sshd。
-- 四个监听端口、`FW_*` 标记/表/优先级与别名端口；
-- `EXEMPT_UIDS`、`EXEMPT_DESTS`；
-- 其余超时与探针窗口一般不需要改。
+控制端在 `INBOX_DIR` 下创建 `bundle-<snapshot_id>-<attempt_id>/`，文件名固定为
+`snapshot.json`、`devices.json`、`rules.json`、`run.json`、`bundle.json`；
+`bundle.json` 最后移入，设备只把存在该标记的目录视为已提交。引擎在事务锁内领取、
+在副本上重算全部哈希，再进入 generation 流程。
 
-配置文件必须 root 所有、0600 或 0400。缺键、未知键、重复键、越界值或含非法字符的值都会被拒绝——`SSHD_PORT` 是唯一可以缺省或留空的键。装好后这份文件位于 `PREFIX/config/android.conf`，之后以安装副本为准。
+## 6. 升级与卸载
 
-## 5. 安装
+升级只换代码，先做身份 CAS；失败按备份回滚。卸载只按 installed.manifest 的
+install-id/owner/sha/mode/dev:ino 删除本包对象，保留 state/inbox/logs/device-id/
+配置文件。详见 README。
 
-```
-bin/install.sh --config /data/local/tmp/android.conf --device DEVICE_ID
-```
+## 7. 离线测试
 
-`DEVICE_ID` 写入 `STATE_DIR/device-id`（0600），之后不可改成别的设备；`devices.json` 中本机条目必须使用同一个 id。
-
-安装器按顺序执行：
-
-1. 按 `MANIFEST.sha256` 校验内容、权限，并拒绝未列出的文件；
-2. 比较 `lib/paths.sh` 的键集合与 `config/android.conf.schema.json`；
-3. 检查配置的二进制与系统工具，执行 BusyBox 能力自检；
-4. 创建 `PREFIX`、`STATE_DIR`、`INBOX_DIR`、`LOG_DIR`；
-5. 发布 `config/android.conf`（0600，不覆盖不同内容）；
-6. 发布 payload（不同内容不覆盖，替换是 upgrade 的职责）；
-7. 写入 device-id；
-8. 渲染 `SERVICE_D_DIR/HOOK_NAME.sh`（0755 root:root）；
-9. 记录 `STATE_DIR/installed.manifest`；
-10. 结束。
-
-它不启动 guard 或 Xray。同一份 bundle 重跑是幂等的。
-
-## 6. 启动
-
-### 6.1 生成基础配置
-
-全新设备（从未跑过旧体系）：
-
-```
-/data/adb/phone-services/package/platform/android/seed-base.sh --skeleton
+```sh
+python3 -B src/android/tests/run_android_tests.py
 ```
 
-从旧体系迁移时用不带 `--skeleton` 的模式，它会从旧 generation 复制并改写日志路径；输出一行 `seeded`、`unchanged` 或 `refused:<原因>`。骨架配置会先用 `xray run -test` 自检，通过后才成为 `STATE_DIR/base-config.json`。
-
-### 6.2 启动 guard
-
-两条等效路径：
-
-```
-sh /data/adb/service.d/proxy-package.sh
-```
-
-或重启手机，`service.d` 在 `late_start` 自动拉起。guard 会先建数据面，再启动 Xray；收件箱（inbox）为空时只维持健康检查。
-
-## 7. 验证
-
-```
-/data/adb/phone-services/package/bin/status.sh
-/data/adb/phone-services/package/bin/status.sh --json
-```
-
-期望 `xray=running`、`firewall=ok`、`pending=false`，`guard_lock=busy` 表示 supervisor 在运行。`sshd_port` 显示 `SSHD_PORT` 或 `sshd_config` 里的端口；显示 `unknown` 表示两处都没有可用端口，此时 `sshd_listening=unknown`，属预期状态而不是故障。
-
-`bin/status.sh` 只读：不启动、不停止、不改配置。
-
-控制端不需要 Ansible，用 `ssh`/`scp` 把 `snapshot.json`、`devices.json`、`rules.json` 写入 `INBOX_DIR`，最后创建 `INBOX_DIR/.ready`。guard 领取后调用 `bin/apply.sh`，校验、采样、构建、`xray run -test`、替换配置、reload、健康探测。
-
-查看结果：
-
-```
-/data/adb/phone-services/package/bin/status.sh
-```
-
-`applied_snapshot_id` 是生效快照，`last_result` 为 `applied` 或 `applied-degraded`，`pending` 必须为 `false`。`pending=true` 时先结算事务，不要发布下一份。
-
-不写任何文件的演练：
-
-```
-/data/adb/phone-services/package/bin/apply.sh --dry-run --device DEVICE_ID --inbox INBOX_DIR
-```
-
-静态检查：
-
-```
-for f in bin/*.sh lib/*.sh core/*.sh platform/android/*.sh platform/android/legacy/*.sh; do
-    sh -n "$f" || exit 1
-done
-jq -e 'type' config/android.conf.schema.json core/sample-example.json schema/*.json >/dev/null
-jq -n -L core -jr 'include "canonical-json"; 1' >/dev/null
-```
-
-离线演练：复制配置，把 `PHONE_ROOT`、`PREFIX`、`STATE_DIR`、`INBOX_DIR`、`LOG_DIR`、`SERVICE_D_DIR` 指向临时目录，`XRAY_BIN` 等指向可执行桩，依次跑 `bin/install.sh --config FILE --device test`、`bin/status.sh --json`、`bin/uninstall.sh`。沙箱里只应留下 `state/`、`inbox/`、`logs/`、`config/android.conf` 与（若被改过）钩子。
-
-真机上的 mksh、Magisk service.d、iptables/ip6tables 与 Xray 行为必须单独验证。
-
-## 8. 升级
-
-```
-bin/upgrade.sh --source . --prefix /data/adb/phone-services/package --dry-run
-bin/upgrade.sh --source . --prefix /data/adb/phone-services/package
-```
-
-升级只替换代码树，`STATE_DIR`、`INBOX_DIR`、`LOG_DIR`、device-id 与 `PREFIX/config/android.conf` 保持不变；service.d 钩子只在字节仍为上次渲染结果时刷新。升级不重启 guard 或 Xray。事务、退出码与手工回滚见 `docs/UPGRADE.md`。
-
-## 9. 卸载
-
-```
-/data/adb/phone-services/package/bin/uninstall.sh
-```
-
-它只删除 `state/installed.manifest` 中哈希与权限仍匹配的文件；先删除仍在字节上匹配记录的 service.d 钩子，并让 firewall 移除本包记录过构建的数据面。`STATE_DIR`、`INBOX_DIR`、`LOG_DIR`、device-id 与 `config/android.conf` 保留。被改过的文件留在原处并列出。手机 sshd 不会被停止或发信号。
-
-卸载依赖安装记录：连字节未变的 service.d 钩子也会在每次（含幂等）重装时刷新进 `installed.manifest`，因此重装后卸载仍能删除它；被外部修改的文件不会被删除，只留在原处并列出。
-
-## 10. 失败与回滚
-
-每个写操作都先留下足以判定"当前处于哪一态"的记录，再改文件；不确定时不假装成功。
-
-- 安装：`MANIFEST.sha256` 在写任何东西之前校验；`publish_file` 只写不存在或字节相同的目标，不同内容不覆盖。中途失败会退出非 0 并保留已发布的文件，但不会写入 `installed.manifest`，因此状态是"未记录的部分安装"——修好原因后重跑同一条命令即可（相同内容被接受，幂等）。
-- 升级：`bin/upgrade.sh` 先把当前代码树备份到 `STATE_DIR/upgrade-backup/<token>/`，并在 `STATE_DIR/upgrade.json` 写入 in-progress 事务，然后才逐文件替换；失败按 `manifest.before` 回放。退出码 `0` 成功、`1` 拒绝（未写）、`2` 已回滚、`3` 回滚未确认（备份与两份 manifest 留在原处，需人工处理）。`state/`、`inbox/`、`logs/`、device-id、`config/android.conf` 不参与升级，也不会被升级回滚。
-- 发布（apply）：替换 base config 之前会落 `state/pending.json` 屏障，然后 reload、健康探测。失败时回滚到 `state/last-good.json` 并写 `last_result=rolled-back`；如果连回滚本身都无法确认（配置已换、reload 失败、文件又被第三方改动），写 `last_result=rollback-unconfirmed` 且**保留 pending**：此时不要发布下一份，先按 `state/pending.json` 里记录的 `last_good_sha256`/`candidate_sha256` 与当前 `base-config.json` 的实际 sha256 对照，确认盘上是哪一份，再人工收敛。
-- 卸载：只删哈希与权限仍匹配安装记录的文件，被改过的留在原处并列出；`STATE_DIR`、`INBOX_DIR`、`LOG_DIR`、device-id 与 `config/android.conf` 保留。要彻底回到干净基线，在确认 guard 已停、数据面已移除后手工删掉 `PREFIX`——这一步本包不做，也不会自动做。
-- 数据面：firewall 记录了自己建立的 iptables 链、ip rule、路由表与改动前的 sysctl 原值；`uninstall.sh` 与 `firewall.sh remove` 只撤自己记录过的东西，别人的规则不动。
-- sshd：端口不可知（`SSHD_PORT` 空且 `sshd_config` 里没有可用 `Port`）时只记一次 `sshd=port-unknown`，不启动也不报故障；本包对 sshd 只拉起、不接管、不发信号。
+全部在 `/tmp/opencode/v11-c-android-suite`（`V11_TEST_BASE` 可改）的 fake root 中运行；
+使用假 Xray（ELF）、假 curl、假 system 目录和记录调用的假 `firewall.sh`，不访问
+`/data/adb`，不执行真实 iptables/ip/sysctl，不启停真实服务。

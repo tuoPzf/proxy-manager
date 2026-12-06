@@ -1,254 +1,176 @@
 #!/system/bin/sh
-# Android health guard. Started from the rendered service.d hook as
-#   guard.sh --supervise
-# and, from inside that supervisor, as
-#   guard.sh --worker
-# It rebuilds the transparent data plane when it drifts, starts Xray when the
-# gates allow it, consumes a ready inbox bundle, probes health and reloads once
-# per failure. It never stops or signals sshd.
-set -eu
+# Health guard for the Android package (v1.1 stage B).
+#
+# One tick drains the inbox and then observes health.
+#
+# The Linux package polls its inbox with a systemd timer; Android has no timer,
+# so the guard tick is the one place that turns a published bundle into a
+# transaction. When a committed bundle (bundle-*/bundle.json) is waiting and the
+# scene is clean - no pending.json, no claim.json, no freeze - the tick runs one
+# normal apply (bin/apply.sh --published, i.e. the engine without --guard:
+# reconcile -> claim -> measure -> build -> apply, writing its receipt). A busy
+# lock means a live transaction already owns the scene: the tick is skipped
+# (75/76) rather than raced. A failed apply leaves one attention key and is not
+# retried in a loop; the receipt keeps the failure detail.
+#
+# Then, as before, the tick hands a read-only health observation to
+# core/apply-v11.sh --guard: the engine takes the same transaction lock,
+# resolves the active generation and calls platform_health. It never
+# reconciles, claims or writes state on this path; a busy lock is skipped.
+#
+# A failed observation then hands one *locked* repair run to
+# core/apply-v11.sh --guard-repair: it proves the active generation and only
+# restarts that same generation when the proof fails (a dead or replaced
+# process). A busy/frozen/unproven-lock tick is never a repair trigger, and a
+# repair never runs concurrently with a transaction - both paths use the one
+# apply lock. A failed repair leaves an attention key instead of a retry loop.
+#
+#   guard.sh [--tick SECONDS] [--once]
+#   guard.sh --supervise          # what the service.d hook runs
+#
+# --tick is cross-checked against config/android.conf so an edited configuration
+# that was never re-rendered cannot silently change the cadence.
+set -u
 umask 077
-adapter=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH= cd -P -- "$adapter/../.." && pwd)
-. "$root/lib/common.sh"
-. "$root/lib/paths.sh"
-. "$root/lib/lock.sh"
-. "$root/lib/sshd.sh"
-conf_load "$root/config/android.conf"
+PKG_ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/../.." && pwd) || exit 1
+. "$PKG_ROOT/lib/common.sh"
+. "$PKG_ROOT/lib/paths.sh"
+conf_load "$PKG_ROOT/config/android.conf"
 conf_export
-[ "$adapter" = "$PACKAGE_DIR/platform/android" ] && [ "$(id -u)" = 0 ] || die 'run installed guard as root'
-private_dir "$STATE" && private_dir "$LOG_DIR" || die 'invalid state or log directory'
-alock="$STATE/apply.lock.d"
-glock="$STATE/guard.lock.d"
-ATTEMPTED_SINCE=$STATE/.attempted-since
+# Only the configured jq may be used; never let the hooks fall back to PATH.
+export JQ_BIN
+# The kernel flock contract resolves ``busybox`` and the shell applets from
+# PATH. Put the configured BusyBox directory and /system/bin first so a guard
+# started from service.d never depends on an inherited environment.
+PATH=${BUSYBOX_BIN%/*}:$SYSTEM_BIN:$PATH
+export PATH
 
-# A claimed attempt whose receipt never arrived blocks the inbox forever unless
-# it is retired. Retiring happens only after a quiet window from the configured
-# ATTEMPTED_ORPHAN_SECONDS: no pending transaction, no migration marker, no live
-# apply. The marker is archived as evidence and nothing else is touched.
-orphan_settle() (
-    os_now=$(bb date -u +%s) || exit 1
-    os_since=
-    if regular "$ATTEMPTED_SINCE"; then
-        os_since=$(bb cat -- "$ATTEMPTED_SINCE" 2>/dev/null) || os_since=
-        case $os_since in ''|*[!0-9]*) os_since= ;; esac
-    fi
-    if [ -z "$os_since" ]; then
-        os_tmp=$(bb mktemp "$STATE/.attempted-since.XXXXXXXX") || exit 1
-        if ! printf '%s\n' "$os_now" > "$os_tmp" || ! bb chmod 600 "$os_tmp" ||
-           ! bb mv -fT -- "$os_tmp" "$ATTEMPTED_SINCE"; then
-            bb rm -f -- "$os_tmp"; exit 1
-        fi
-        log 'inbox deferred: previous attempt unknown; orphan window started'
-        exit 1
-    fi
-    os_wait=$ATTEMPTED_ORPHAN_SECONDS
-    os_elapsed=$((os_now - os_since))
-    [ "$os_elapsed" -ge "$os_wait" ] || exit 1
-    absent "$PENDING_STATE" || exit 1
-    ! migration_pending || exit 1
-    case $(lock_status "$alock") in busy) exit 1 ;; esac
-    os_at=$(bb date -u '+%Y-%m-%dT%H:%M:%SZ') || exit 1
-    os_tag=$(bb date -u '+%Y%m%dT%H%M%SZ') || exit 1
-    os_dest=$STATE/attempted-orphan-$os_tag.json
-    if [ -e "$os_dest" ] || [ -L "$os_dest" ]; then
-        os_dest=$STATE/attempted-orphan-$os_tag-$$.json
-    fi
-    os_tmp=$(bb mktemp "$STATE/.attempted-orphan.XXXXXXXX") || exit 1
-    if ! "$JQ_BIN" -n --arg at "$os_at" --arg reason attempted-without-receipt \
-        --arg source inbox/.attempted --argjson since "$os_since" --argjson waited "$os_elapsed" \
-        '{schema:1,archived_at:$at,reason:$reason,source:$source,
-          first_seen_epoch:$since,waited_seconds:$waited}' > "$os_tmp"; then
-        bb rm -f -- "$os_tmp"; exit 1
-    fi
-    if ! bb chmod 600 "$os_tmp" || ! bb mv -nT -- "$os_tmp" "$os_dest" ||
-       [ -e "$os_tmp" ] || [ -L "$os_tmp" ]; then
-        bb rm -f -- "$os_tmp"; exit 1
-    fi
-    bb rm -f -- "$INBOX/.attempted" || exit 1
-    bb rm -f -- "$ATTEMPTED_SINCE"
-    log "inbox: orphan attempt archived as ${os_dest##*/}"
-    exit 0
-)
-
-consume_inbox() (
-    opl=$STATE/operation.lock.d
-    [ ! -L "$opl" ] || exit 1
-    lock_acquire "$opl" "$STATE" || exit 0
-    trap 'lock_release "$opl"' 0
-    trap 'exit 1' HUP INT TERM
-    regular "$INBOX/.ready" || exit 0
-    for input in snapshot.json devices.json rules.json; do
-        regular "$INBOX/$input" || exit 0
-    done
-    regular "$DEVICE_FILE" || { log 'inbox deferred: invalid device id file'; exit 0; }
-    IFS= read -r device < "$DEVICE_FILE" || exit 0
-    valid_device "$device" || { log 'inbox deferred: invalid device id'; exit 0; }
-    if ! absent "$INBOX/.attempted"; then
-        regular "$INBOX/.attempted" || { log 'inbox deferred: previous attempt unknown'; exit 0; }
-        previous=
-        if regular "$RESULT_STATE"; then
-            previous=$(bb cat -- "$RESULT_STATE" 2>/dev/null || true)
-        fi
-        case $previous in
-            failed|applied|applied-degraded|skipped|disabled)
-                bb rm -f -- "$INBOX/.attempted" || exit 1
-                bb rm -f -- "$ATTEMPTED_SINCE" ;;
-            *)
-                orphan_settle || { log 'inbox deferred: previous attempt unknown'; exit 0; } ;;
-        esac
-    else
-        bb rm -f -- "$ATTEMPTED_SINCE"
-    fi
-    absent "$PENDING_STATE" || { log 'inbox deferred: pending transaction'; exit 0; }
-    boot_registered || { log 'inbox deferred: boot hook missing'; exit 0; }
-    apply_allowed || { log 'inbox deferred: apply not allowed'; exit 0; }
-    ! migration_pending || { log 'inbox deferred: migration pending'; exit 0; }
-    # Invalidate any prior receipt before claiming.
-    result_tmp=$(bb mktemp "$STATE/.result.XXXXXXXX") || exit 1
-    if ! printf '%s\n' unknown > "$result_tmp" || ! bb mv -fT -- "$result_tmp" "$RESULT_STATE"; then
-        bb rm -f -- "$result_tmp"; exit 1
-    fi
-    # Freeze the exact claimed input while publication is excluded.
-    frozen=$(bb mktemp -d "$STATE/inbox-run.XXXXXXXX") || exit 1
-    for input in snapshot.json devices.json rules.json; do
-        bb cp -- "$INBOX/$input" "$frozen/$input" && bb chmod 600 "$frozen/$input" || exit 1
-    done
-    bb mv -- "$INBOX/.ready" "$INBOX/.attempted" || exit 1
-    lock_release "$opl"
-    rc=0
-    "$ANDROID_SH" "$PACKAGE_DIR/bin/apply.sh" --device "$device" --inbox "$frozen" || rc=$?
-    lock_acquire "$opl" "$STATE" || { log 'inbox: completion lock busy; attempt retained'; exit 1; }
-    case $rc in
-        0) bb rm -rf -- "$frozen"; bb rm -f -- "$INBOX/.attempted" || log 'inbox: could not remove completed attempt' ;;
-        75)
-            bb rm -rf -- "$frozen"
-            if absent "$INBOX/.ready" && regular "$INBOX/.attempted"; then
-                bb mv -- "$INBOX/.attempted" "$INBOX/.ready" || log 'inbox: could not restore busy attempt'
-            else log 'inbox: busy attempt retained; newer marker or invalid attempt'; fi ;;
-        1)
-            if absent "$PENDING_STATE" && regular "$RESULT_STATE" &&
-               [ "$(bb cat -- "$RESULT_STATE" 2>/dev/null || true)" = failed ]; then
-                bb rm -rf -- "$frozen"
-                bb rm -f -- "$INBOX/.attempted" || log 'inbox: could not remove failed attempt'
-            else log 'inbox: apply outcome unknown; attempt retained'; fi ;;
-        *) log "inbox: apply outcome unknown rc=$rc; attempt retained" ;;
+unit_tick=
+once=no
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --tick)
+            [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$unit_tick" ] || die 'usage: guard.sh [--supervise] [--tick SECONDS] [--once]'
+            unit_tick=$2
+            shift 2
+            ;;
+        --once) [ "$once" = no ] || die 'usage: guard.sh [--supervise] [--tick SECONDS] [--once]'; once=yes; shift ;;
+        --supervise) shift ;;   # the service.d hook's default loop
+        *) die "unknown argument: $1" ;;
     esac
-)
+done
+if [ -n "$unit_tick" ]; then
+    [ "$unit_tick" = "$GUARD_TICK" ] ||
+        die "guard tick $unit_tick does not match GUARD_TICK=$GUARD_TICK; re-run bin/install.sh"
+fi
 
-case ${1:-} in
---supervise)
-    [ ! -L "$glock" ] || exit 1
-    lock_acquire "$glock" "$STATE" || exit 0
-    trap 'lock_release "$glock"' 0
-    trap 'exit 1' HUP INT TERM
-    regular "$GUARD_LOG" || absent "$GUARD_LOG" || exit 1
-    exec >>"$GUARD_LOG" 2>&1
-    attempts=0
-    while boot_registered; do
-        rc=0; "$ANDROID_SH" "$adapter/guard.sh" --worker 4>&- || rc=$?
-        boot_registered || break
-        attempts=$((attempts+1)); log "worker exited rc=$rc; restart $attempts/4"
-        sshd_ensure || log 'sshd: ensure failed after worker exit'
-        if [ "$attempts" -ge 4 ]; then
-            while boot_registered; do
-                log 'worker restart budget exhausted'
-                sshd_ensure || log 'sshd: ensure failed in stalled supervisor'
-                bb sleep 300 4>&-
-            done
-            break
-        fi
-        bb sleep 30 4>&-
+hooks=$XRAY_HOOKS
+regular "$hooks" || die "missing platform hooks: $hooks"
+
+export V11_PKG_ROOT=$PKG_ROOT
+export V11_STATE_DIR=$STATE
+export V11_XRAY_BIN=$XRAY_BIN
+export V11_BUSYBOX_BIN=$BUSYBOX_BIN
+export V11_SYSTEM_BIN=$SYSTEM_BIN
+export V11_CURL_BIN=$SYSTEM_BIN/curl
+export V11_JQ_BIN=$JQ_BIN
+export V11_HEALTH_URL=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
+export V11_HEALTH_TIMEOUT=${V11_HEALTH_TIMEOUT:-${HEALTH_TIMEOUT:-30}}
+export V11_SERVICE_STAT=$XRAY_SERVICE_STAT
+export V11_LOG_DIR=$LOG_DIR
+export TMPDIR=${TMPDIR:-$STATE}
+
+# One tick. The two sampling knobs are handed to this run only: a published
+# apply started by the same tick must keep probing health on its own terms
+# (applied vs applied-degraded), and a repair restart must not inherit the
+# tick's sampling either.
+run_tick() {
+    V11_HEALTH_SAMPLE=1 \
+    V11_HEALTH_EXTERNAL_EVERY=$HEALTH_EXTERNAL_EVERY \
+    V11_GUARD_MANAGED_EVERY=$GUARD_MANAGED_EVERY \
+        "$ANDROID_SH" "$PKG_ROOT/core/apply-v11.sh" --state "$STATE" --guard --hooks "$hooks"
+}
+
+# Durable note in state/attention: same file and key format the engine and the
+# hooks use there (timestamp<TAB>key, deduplicated by key), so a failed apply
+# cannot grow the file on every tick.
+note_attention() { # KEY
+    _na_key=$1
+    [ -d "$STATE" ] && [ ! -L "$STATE" ] || return 0
+    _na_file=$STATE/attention
+    if [ -f "$_na_file" ] && [ ! -L "$_na_file" ] &&
+        "$BUSYBOX_BIN" awk -F '	' -v k="$_na_key" '$2==k{found=1} END{exit !found}' \
+            "$_na_file" 2>/dev/null; then
+        return 0
+    fi
+    printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_na_key" >> "$_na_file" 2>/dev/null || :
+}
+
+# A committed bundle is a bundle-* directory whose bundle.json is already in
+# place; the controller writes that file last, so anything else is an
+# unfinished publish and the engine would not claim it either.
+inbox_ready() {
+    [ -d "$INBOX" ] && [ ! -L "$INBOX" ] || return 1
+    for _ir_dir in "$INBOX"/bundle-*; do
+        [ -d "$_ir_dir" ] && [ ! -L "$_ir_dir" ] || continue
+        [ -f "$_ir_dir/bundle.json" ] && [ ! -L "$_ir_dir/bundle.json" ] && return 0
     done
-    lock_release "$glock" ;;
---worker)
-    starts=0; ticks=0; failed=no; old_wait=0; firewall_ready=no
-    inbox_pid=
-    xray_identity >/dev/null 2>&1 && starts=1
-    log 'worker started; waiting for runtime gates'
-    while boot_registered; do
-        if [ -n "$inbox_pid" ] && ! kill -0 "$inbox_pid" 2>/dev/null; then
-            wait "$inbox_pid" || log 'inbox consumer exited unexpectedly'
-            inbox_pid=
-        fi
-        if [ -z "$inbox_pid" ] && regular "$INBOX/.ready"; then
-            consume_inbox 8>&- &
-            inbox_pid=$!
-        fi
-        if ! runtime_allowed; then
-            log 'waiting: disabled, paused, migration or legacy transaction present'
-            old_wait=0
-            firewall_ready=no
-        else
-            if [ "$firewall_ready" != yes ]; then
-                if "$ANDROID_SH" "$adapter/firewall.sh" ensure; then
-                    firewall_ready=yes
-                    log 'transparent data plane ready'
-                else
-                    log 'waiting: transparent data plane not ready; retry next tick'
-                fi
-            elif ! "$ANDROID_SH" "$adapter/firewall.sh" status >/dev/null 2>&1; then
-                log 'transparent data plane drift; reapplying'
-                fw_rc=0
-                "$ANDROID_SH" "$adapter/firewall.sh" apply || fw_rc=$?
-                case $fw_rc in
-                    0) log 'transparent data plane reapplied' ;;
-                    75) firewall_ready=no; log 'firewall reapply busy; retry next tick' ;;
-                    *) firewall_ready=no; log 'firewall reapply failed; will retry' ;;
-                esac
-            fi
-            if [ "$firewall_ready" = yes ] &&
-               ! "$ANDROID_SH" "$adapter/firewall.sh" status >/dev/null 2>&1; then
-                firewall_ready=no
-                log 'transparent data plane drift-persistent; not starting Xray'
-            fi
-            if [ "$firewall_ready" = yes ]; then
-                if xray_identity >/dev/null 2>&1 && [ "$starts" -gt 0 ]; then
-                    old_wait=0
-                    ticks=$((ticks+1))
-                    if [ "$ticks" -ge 10 ]; then
-                        ticks=0
-                        if regular "$APPLIED_STATE"; then
-                            rules=$(bb mktemp "$STATE/.guard-rules.XXXXXXXX") || exit 1
-                            health=125
-                            if "$JQ_BIN" -ce '.rules | objects' "$APPLIED_STATE" > "$rules"; then
-                                health=0
-                                "$ANDROID_SH" "$adapter/health.sh" "$CONFIG" "$rules" "$HEALTH_PORT" || health=$?
-                            fi
-                            if [ "$health" -eq 0 ] || [ "$health" -eq 2 ]; then
-                                [ "$failed" = no ] || log 'health recovered'; failed=no
-                            else
-                                if [ "$failed" = no ]; then
-                                    failed=yes; log 'health failed; one reload attempt'
-                                    ( lock_acquire "$alock" "$STATE" || exit 1
-                                      trap 'lock_release "$alock"' EXIT
-                                      trap 'exit 1' HUP INT TERM
-                                      "$ANDROID_SH" "$adapter/reload.sh" 8>&- ) || log 'reload failed or busy'
-                                else log 'health remains failed; no repeated reload'; fi
-                            fi
-                            bb rm -f -- "$rules"
-                        else log 'health skipped: no applied state'; fi
-                    fi
-                elif ! xray_conflicts_clear; then
-                    old_wait=$((old_wait+30))
-                    if [ "$old_wait" -ge 300 ]; then log 'foreign Xray still present after five minutes; continuing to wait'; else log "waiting for foreign Xray ($old_wait/300 seconds)"; fi
-                elif ! ports_clear; then
-                    log 'waiting: listener present or socket inspection failed'
-                elif [ "$starts" -ge 4 ]; then
-                    log 'Xray lifetime restart budget exhausted; only recording'
-                else
-                    ( lock_acquire "$alock" "$STATE" || exit 1
-                      trap 'lock_release "$alock"' EXIT
-                      trap 'exit 1' HUP INT TERM
-                      runtime_allowed && xray_conflicts_clear && ports_clear || exit 1
-                      "$ANDROID_SH" "$adapter/reload.sh" 8>&-
-                    ) && { starts=$((starts+1)); log "Xray start attempt $starts/4"; } || log 'start deferred: gate or lock changed'
-                fi
-            fi
-        fi
-        sshd_ensure || log 'sshd: ensure failed'
-        bb sleep "$GUARD_TICK"
-    done
-    log 'worker stopped' ;;
-*) exit 2 ;;
-esac
+    return 1
+}
+
+# Apply only on a clean scene: an open transaction (pending/claim) belongs to
+# reconcile, and a frozen device is read-only. Both are the engine's own gates,
+# repeated here so a tick does not even try.
+scene_clean() {
+    [ ! -e "$STATE/freeze" ] && [ ! -L "$STATE/freeze" ] || return 1
+    [ ! -e "$STATE/pending.json" ] && [ ! -L "$STATE/pending.json" ] || return 1
+    [ ! -e "$STATE/claim.json" ] && [ ! -L "$STATE/claim.json" ] || return 1
+    return 0
+}
+
+# The engine without --guard: the same entry the controller's apply uses.
+run_published() {
+    "$ANDROID_SH" "$PKG_ROOT/bin/apply.sh" --published
+}
+
+# A failed observation is the only repair trigger. The repair is a second
+# engine run, so it takes the same transaction lock: a concurrent apply wins
+# the lock and this tick is skipped (75/76), never overlapped. A frozen device
+# (10) and an unproven lock (76) are not repair triggers either. The repair
+# proves the active generation itself and restarts it only when that proof
+# fails; it writes no receipt and never touches active/applied.
+run_repair() {
+    "$ANDROID_SH" "$PKG_ROOT/core/apply-v11.sh" --state "$STATE" \
+        --guard-repair --hooks "$hooks"
+}
+
+tick_once() {
+    if scene_clean && inbox_ready; then
+        _ap_rc=0
+        run_published || _ap_rc=$?
+        case $_ap_rc in
+            0) ;;                       # applied (or skipped-degraded): observe below
+            10) ;;                      # frozen: the observation reports it
+            75|76) return $_ap_rc ;;    # a live transaction owns the scene
+            *) note_attention inbox-apply-failed ;;   # one key, no retry loop
+        esac
+    fi
+    _to_rc=0
+    run_tick || _to_rc=$?
+    case $_to_rc in
+        0|10|75|76) return $_to_rc ;;
+    esac
+    run_repair
+}
+
+if [ "$once" = yes ]; then
+    tick_once
+    exit $?
+fi
+# One observation per tick, forever; a failed observation triggers one repair
+# attempt. A busy or failed tick keeps the cadence; nothing here loops on a
+# failure or turns into a retry storm.
+while :; do
+    tick_once >/dev/null 2>&1 || :
+    "$BUSYBOX_BIN" sleep "$GUARD_TICK"
+done

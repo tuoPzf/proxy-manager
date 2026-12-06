@@ -1,9 +1,9 @@
-"""Pre-flight gates: the controller lock, the retired-writer check, the engine
-asset check and the strict output-directory walk.
+"""Pre-flight gates: the controller lock, the engine asset check and the strict
+output-directory walk.
 
-All values (lock root, unit names, engine paths) are parameters. The lock root
-is the same directory the run uses for its journal, so ``--state`` decides both
-and a run can never take a lock in one state tree while writing into another.
+All values (lock root, engine paths) are parameters. The lock root is the same
+directory the run uses for its journal, so ``--state`` decides both and a run
+can never take a lock in one state tree while writing into another.
 """
 import fcntl
 import os
@@ -48,36 +48,6 @@ def release_lock(fd):
         os.close(fd)
     except OSError:
         pass
-
-
-def _systemctl(args):
-    return subprocess.run(['systemctl'] + args, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True)
-
-
-def old_writer_stopped(units):
-    """True only when every retired unit is inactive/failed or really deleted.
-
-    A unit that is running, activating, in an unknown state, or whose state
-    cannot be queried keeps the gate closed.
-    """
-    for unit in units:
-        try:
-            result = _systemctl(['is-active', unit])
-        except OSError:
-            return False
-        state = result.stdout.strip()
-        if result.returncode == 3 and state in ('inactive', 'failed'):
-            continue
-        if result.returncode == 4:
-            try:
-                shown = _systemctl(['show', '-p', 'LoadState', '--value', unit])
-            except OSError:
-                return False
-            if shown.returncode == 0 and shown.stdout.strip() == 'not-found':
-                continue
-        return False
-    return True
 
 
 def require_engine(config):

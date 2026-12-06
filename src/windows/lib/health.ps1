@@ -87,12 +87,19 @@ try {
             }
         } elseif ($site.mode -eq 'populated') {
             if ($site.probe -ne 'path' -or -not [bool]$site.covered) {
-                # No pool-owned probe path (or the URL host is outside the pool
-                # domains): the auto probe cannot stand in for this pool, so the
-                # pool stays unverified and the overall result is degraded.
-                $state = 'unverified'
-                if ($result -eq 0) { $result = 2 }
-                $unverified += [string]$site.name
+                if ($site.filter -eq 'none') {
+                    # filter:none pools have no site gate by design, so they have
+                    # no pool-owned probe path on purpose. Report them without
+                    # treating the absence as a fault or a degradation.
+                    $state = 'unfiltered'
+                } else {
+                    # No pool-owned probe path (or the URL host is outside the pool
+                    # domains): the auto probe cannot stand in for this pool, so the
+                    # pool stays unverified and the overall result is degraded.
+                    $state = 'unverified'
+                    if ($result -eq 0) { $result = 2 }
+                    $unverified += [string]$site.name
+                }
             } else {
                 $probe = Invoke-SiteProbe $site.url
                 if ($probe.Code -eq 124) { exit 124 }

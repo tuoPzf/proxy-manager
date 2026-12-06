@@ -7,7 +7,7 @@
 # ever evaluated as shell. A missing key, an unknown key, a duplicate key or a
 # value of the wrong kind stops the caller before anything is written.
 
-CONF_KEYS='PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN
+CONF_KEYS='PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG BASE_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN
 XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR
 LOGROTATE_DIR XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK HEALTH_TIMEOUT
 APPLY_SETTLE_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END'
@@ -77,8 +77,8 @@ conf_load() { # FILE
 # Strips a trailing slash from every path key (a lone "/" is kept) so derived
 # paths never contain "//" and comparisons are exact.
 conf_normalize() {
-    for cn_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_BIN JQ_BIN \
-        CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR \
+    for cn_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG BASE_CONFIG XRAY_ASSET_DIR \
+        XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR \
         LOGROTATE_DIR; do
         eval "cn_val=\$$cn_key"
         while [ "${#cn_val}" -gt 1 ]; do
@@ -100,9 +100,9 @@ conf_require() {
 
 conf_validate() {
     conf_require
-    for cv_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN \
-        XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR \
-        LOGROTATE_DIR; do
+    for cv_key in PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG BASE_CONFIG XRAY_ASSET_DIR \
+        XRAY_ASSET_DROPIN XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN \
+        SYSTEMCTL_BIN SYSTEMD_UNIT_DIR LOGROTATE_DIR; do
         eval "cv_val=\$$cv_key"
         valid_abs "$cv_val" || die "$cv_key must be an absolute path"
     done
@@ -137,6 +137,24 @@ conf_derive() {
     APPLIED_STATE=$STATE_DIR/applied.json
     PENDING_STATE=$STATE_DIR/pending.json
     RESULT_STATE=$STATE_DIR/last_result
+    # v1.1 stage B: the transaction engine reads its base config and its
+    # platform params from fixed package paths, and drives the Xray unit through
+    # the EnvironmentFile below (PM_XRAY_CONFIG=<generation>/config.json).
+    PARAMS_FILE=$STATE_DIR/params
+    SYNC_MODE_FILE=$STATE_DIR/sync-mode
+    XRAY_TARGET_ENV=$STATE_DIR/xray-target.env
+    XRAY_SERVICE_STAT=$STATE_DIR/service.stat
+    XRAY_ADOPT_DROPIN_DIR=$SYSTEMD_UNIT_DIR/$XRAY_UNIT.d
+    XRAY_ADOPT_DROPIN=$XRAY_ADOPT_DROPIN_DIR/10-proxy-manager.conf
+    ADOPT_DIR=$STATE_DIR/adopt
+    # Package-owned destinations for the bundled payload. The vendored
+    # Xray/jq/curl are published here (never on a system path), and the geo
+    # assets sit beside them so the package's own drop-in can point the running
+    # Xray at a directory this installation owns. bin/install.sh renders the
+    # three binary keys and XRAY_ASSET_DIR of the installed configuration to
+    # these paths for a bundled install.
+    BIN_DIR=$PREFIX/bin
+    BUNDLE_ASSET_DIR=$PREFIX/share/xray
 }
 
 conf_export() {
@@ -149,6 +167,9 @@ conf_export() {
     export XRAY_ASSET_DROPIN_DIR
     export DEVICE_FILE INSTALLED_MANIFEST GUARD_LOG APPLIED_STATE PENDING_STATE
     export RESULT_STATE CONF_FILE
+    export BASE_CONFIG PARAMS_FILE SYNC_MODE_FILE XRAY_TARGET_ENV XRAY_SERVICE_STAT
+    export XRAY_ADOPT_DROPIN_DIR XRAY_ADOPT_DROPIN ADOPT_DIR
+    export BIN_DIR BUNDLE_ASSET_DIR
 }
 
 # Renders a unit or logrotate template. The value charset enforced by
@@ -164,6 +185,10 @@ conf_render() { # SRC DST
         -e "s|@LOG_DIR@|$LOG_DIR|g" \
         -e "s|@XRAY_CONFIG@|$XRAY_CONFIG|g" \
         -e "s|@XRAY_ASSET_DIR@|$XRAY_ASSET_DIR|g" \
+        -e "s|@XRAY_BIN@|$XRAY_BIN|g" \
+        -e "s|@BASE_CONFIG@|$BASE_CONFIG|g" \
+        -e "s|@XRAY_TARGET_ENV@|$XRAY_TARGET_ENV|g" \
+        -e "s|@XRAY_ADOPT_DROPIN@|$XRAY_ADOPT_DROPIN|g" \
         -e "s|@XRAY_UNIT@|$XRAY_UNIT|g" \
         -e "s|@UNIT_PREFIX@|$UNIT_PREFIX|g" \
         -e "s|@GUARD_TICK@|$GUARD_TICK|g" \

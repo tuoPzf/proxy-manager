@@ -64,5 +64,6 @@ def covered($url;$domains):
    sites: [$sites[] | . as $s
      | ($p.pools | map(select(.name==$s.name)) | one) as $policy
      | {name:$s.name, mode:$s.mode, probe:$s.probe, num:$s.num,
+        filter:($policy.filter // "site"),
         url:($policy.site.url | https), codes:($policy.site.codes | map(tostring)),
         covered: covered(($policy.site.url|https); ($policy.domains // []))}]}

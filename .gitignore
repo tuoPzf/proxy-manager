@@ -4,3 +4,11 @@ __pycache__/
 *.pyc
 state/
 logs/
+
+# Third-party binaries and geo data are not published; see docs/BUILD.md.
+vendor/
+
+# Build outputs and scratch trees.
+packages/
+out/
+.build/

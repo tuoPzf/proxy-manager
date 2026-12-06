@@ -5,169 +5,187 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/release-1.0.0-brightgreen.svg" alt="Release">
+  <img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License">
+  <img src="https://img.shields.io/badge/release-1.1.0-brightgreen.svg" alt="Release">
+  <img src="https://img.shields.io/badge/packages-6-informational.svg" alt="Packages">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Android%20%7C%20Windows-lightgrey.svg" alt="Platforms">
-  <img src="https://img.shields.io/badge/packages-4-informational.svg" alt="Packages">
+</p>
+
+<p align="center">
+  <a href="README.en.md">English</a> · 中文
 </p>
 
 ---
 
-proxy-manager 把「订阅聚合 → 测速排名 → 快照构建 → 多端分发 → 本端应用」串成一条可重复执行的流水线。控制端只负责收集与调度，每台设备在自己的网络里完成测量与配置落地，互不共享排名，也不互相转发流量。
+## 这是什么
 
-项目由四个可独立安装的包组成：一个控制端和三个设备端（Linux、Android、Windows）。所有部署参数由配置文件提供，同一份代码可以运行在不同前缀、不同端口、不同服务名的环境中。
+proxy-manager 把「订阅聚合 → 测速排名 → 快照构建 → 多端发布 → 本端应用」串成一条可重复执行的流水线。
+控制端只负责拉取、测量、排名与调度；每台设备在自己的网络里重新测量、生成配置并原子切换 Xray，
+设备之间不共享排名，也不互相转发流量。
 
-## Features
+控制端通过系统 `ssh`/`scp` 直连设备，不需要 Ansible 或其他配置管理工具。所有部署参数
+（安装前缀、端口、服务名、调度周期、设备身份）都来自配置，缺必填项时 fail-closed。
 
-- **多源订阅聚合**：按源解析、去重、隔离失败源，源异常不影响其它源。
-- **本机测量**：设备在自己的网络完成延迟、下载与可靠性采样，按统一公式形成排名。
-- **快照分发**：控制端构建 `snapshot` 并连同设备清单与规则一起下发，`.ready` 最后原子落地。
-- **三平台设备端**：Linux、Android（Magisk/root）、Windows（PowerShell 5.1）各自完成构建、校验与健康检查。
-- **开箱即用**：Xray、jq、curl、WinSW 等运行时二进制随包提供，安装器默认落位并校验版本。
-- **配置驱动**：安装前缀、端口、服务名、调度周期、设备身份均来自配置，缺必填项时 fail-closed。
-- **事务化生命周期**：安装、升级、卸载以 `MANIFEST` 为准；升级带前后清单与回滚，卸载只删除仍匹配的文件。
-- **可观测**：每轮生成 journal 与每设备回执；阶段、错误码与结果可追溯。
-- **守护与自愈**：设备端守护负责收件箱消费、健康巡检与失败恢复；Android 端包含透明数据面与 sshd 拉起。
+## 六个包
 
-## Packages
+| 包 | 角色 | 前置条件 |
+|---|---|---|
+| `proxy-distributor` | 控制端：经出口拉取订阅、评分、构建快照、SSH 发布、收集回执 | Linux + python3 + jq + 到设备的 SSH 免密（或指定 key）；一份订阅 URL |
+| `proxy-agent-linux` | Linux 设备端：接管或创建 Xray unit，领取并应用快照 | root + systemd；xray/jq/curl 随包 |
+| `proxy-agent-android` | Android 设备端：guard 守护、领取/应用、防火墙校验 | root + Magisk + busybox；透明代理需设备支持 iptables |
+| `proxy-agent-windows` | Windows 设备端：WinSW 服务托管、领取/应用 | 管理员权限 + PowerShell 5.1；装完必须手动启动 supervisor |
+| `proxy-relay`（可选） | 中转落地：xray SS2022，只放行 TCP/443 出站 | Linux + nft + ss + 一个可用端口（默认请自选 ≥1024） |
+| `proxy-egress`（可选） | 控制端专用订阅出口（回环 SOCKS5）：443 走 relay，其它端口走本机 agent | Linux + systemd + jq；依赖控制端配置中的 `relay.profiles` |
 
-| 包 | 说明 |
+`src/common/` 是六个包共享的核心（校验、采样、评分、快照构建），构建时注入到各包，不单独发布。
+
+## 前置条件
+
+- **控制端**：Linux、`python3` 3.8+、`jq` 1.6+、`curl`、`ssh`/`scp`、`sha256sum`、`flock`；
+  订阅源为 Clash YAML 时需要 PyYAML，分享链接源不需要。
+- **Linux 设备端**：root、systemd、sshd；随包自带 xray/jq/curl 与 geo 数据。
+- **Android 设备端**：root、Magisk（提供 busybox）、sshd；随包自带 xray/jq 与 geo 数据。
+- **Windows 设备端**：Windows 10/11、PowerShell 5.1、管理员权限、OpenSSH Server；
+  随包自带 xray/jq/WinSW 与 geo 数据。
+- **relay / egress**：见各自 `docs/INSTALL.md`；两者都不参与设备发布循环。
+
+## 安装顺序
+
+1. **控制端**安装 `proxy-distributor`，完成配置并写入设备清单。
+2. **设备端**按各自 `docs/INSTALL.md` 安装 Linux / Android / Windows agent。
+   Linux 与 Android 装完即进入领取循环；Windows 装完必须手动启动 supervisor。
+   *控制端首次发布前，目标设备的 inbox 必须已由 agent 建好。*
+3. **（可选）** 境外 VPS 安装 `proxy-relay`，把生成的 profile 写入控制端 `relay.profiles.<name>`。
+4. **（可选）** 控制端本机安装 `proxy-egress`，再把 `sources.egress` 指向 `127.0.0.1:20808`。
+5. 发起一轮发布：`systemctl start proxy-distributor`（oneshot，跑完自动结束）。
+
+## 最小可用路径
+
+一个控制端 + 一台设备端 + 一份订阅 URL 即可完成闭环。
+
+控制端：
+
+```sh
+tar -xzf proxy-distributor-1.1.0.tar.gz
+cd proxy-distributor-1.1.0
+sha256sum -c MANIFEST.sha256
+sh install.sh --subscription-file /root/example/sub.url \
+  --device 'id=web1,platform=linux,host=10.0.0.5,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
+```
+
+设备端（Linux 示例，先按 `docs/INSTALL.md` 填好配置）：
+
+```sh
+tar -xzf proxy-agent-linux-1.1.0.tar.gz
+cd proxy-agent-linux-1.1.0
+sha256sum -c MANIFEST.sha256
+sh bin/install.sh --config config/package.conf.example --device web1 --prefix /opt/proxy-manager/agent
+```
+
+发布与查看：
+
+```sh
+systemctl start proxy-distributor
+bin/pd-status --config /etc/proxy-manager/config.json
+```
+
+`--device` 可重复多次；正式执行前先加 `--dry-run` 看计划。订阅 URL 与连接凭据只在控制端
+私有目录中维护，不写入仓库、不进设备包。
+
+## 测试与验证
+
+各包自带测试，按包运行：
+
+| 套件 | 结果（1.1.0） |
 |---|---|
-| [proxy-distributor-1.0.0.tar.gz](packages/proxy-distributor-1.0.0.tar.gz) | 控制端：订阅、测速、快照、分发、回执、调度 |
-| [proxy-agent-linux-1.0.0.tar.gz](packages/proxy-agent-linux-1.0.0.tar.gz) | Linux 设备端 |
-| [proxy-agent-android-1.0.0.tar.gz](packages/proxy-agent-android-1.0.0.tar.gz) | Android 设备端（Magisk/root） |
-| [proxy-agent-windows-1.0.0.zip](packages/proxy-agent-windows-1.0.0.zip) | Windows 设备端（PowerShell 5.1） |
+| common | 1030 PASS |
+| linux | 434 PASS |
+| android（`V11_MKSH=` 指定 mksh） | 1182 PASS |
+| windows | 762（包内 768）条结构断言 PASS，无 PowerShell 运行时 |
+| distributor | ctl 88 / publish 210 / allow 23 / root 78 / cleanup 119 / relay 46 |
+| relay | 102 项通过 |
+| egress | 124 项通过 |
 
-校验文件：[SHA256SUMS](packages/SHA256SUMS)。
+构建产物还可做逐文件校验：在与 `SHA256SUMS` 同目录执行 `sha256sum -c SHA256SUMS`。
+**Windows 测试套件为静态结构测试，真机验证见 [交付说明](docs/DELIVERY-v1.1.md)。**
 
-安装顺序：先安装三台设备端，再安装控制端。
+## 安全与隐私
 
-## Architecture
+- 不收集用户数据，不含遥测；运行日志留在本机。
+- 不内置任何订阅、节点、密钥或真实地址；示例配置一律使用占位符与文档保留网段。
+- 订阅地址、连接凭据、中继密钥只存在于控制端私有配置，权限 `0600`/`0700`，不进入仓库与交付包。
+- 发布通道是操作者自己的 SSH 密钥；仓库不包含通道凭据。
+- relay 默认只放行公网 TCP/443 出站，拒绝回环、私网、元数据地址与 UDP。
 
-```mermaid
-flowchart LR
-    subgraph Controller
-        S[Subscriptions] --> F[Fetch / Parse]
-        F --> M[Local measurement]
-        M --> R[Ranking]
-        R --> K[Snapshot bundle]
-        K --> D[Distributor]
-        D --> J[Journal / Receipts]
-        T[Timer] --> D
-    end
-    subgraph Agents
-        I[Inbox] --> A[Sample / Build / Apply]
-        A --> X[xray]
-        G[Guard] --> A
-    end
-    D -->|snapshot + devices + rules| I
-    A -->|receipt| J
-```
+## 从源码构建
 
-- 控制端按周期拉取订阅，在本机测速并排名，生成快照。
-- 设备端收到 bundle 后在本地再测速、构建候选、执行 `xray -test` 与健康检查，再原子替换配置。
-- 回执写回控制端，未结算的状态会被保留，不做猜测式回滚。
+要求：`sh`、`python3`、`jq`、`zip`、`sha256sum`。仓库不发布 `vendor/`（第三方二进制与 geo 数据），
+需要按 [docs/BUILD.md](docs/BUILD.md) 的布局放到仓库根目录后再构建。
 
-更完整的组件、状态机与接口说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
-
-## Quick start
-
-1. 在设备端主机解压对应包，按 `docs/<platform>/INSTALL.md` 填写配置并安装。
-
-```shell
-tar -xzf proxy-agent-linux-1.0.0.tar.gz
-cd proxy-agent-linux-1.0.0
-sudo ./bin/install.sh --prefix /opt/proxy-package --config /etc/proxy-manager/package.conf
-```
-
-2. 在控制端解压分发器包，配置订阅目录、设备清单与规则。
-
-```shell
-tar -xzf proxy-distributor-1.0.0.tar.gz
-cd proxy-distributor-1.0.0
-sudo ./install.sh --config /etc/proxy-manager/config.json
-```
-
-3. 运行一轮分发并确认回执。
-
-```shell
-sudo ./bin/proxy-distributor --config /etc/proxy-manager/config.json --apply
-./bin/pd-status --config /etc/proxy-manager/config.json
-```
-
-4. 启用定时器。
-
-```shell
-sudo systemctl enable --now proxy-distributor.timer
-```
-
-## Prerequisites
-
-- 控制端：Linux、`python3`、`ssh`/`scp`、`jq`；不需要 Ansible。
-- Linux 设备端：`systemd`、`root`、`sshd`；xray/jq/curl 与 geo 数据随包。
-- Android 设备端：`root` + `Magisk`（提供 busybox）、`sshd`（用于控制端连接）；xray/jq/geo 随包。
-- Windows 设备端：Windows 10/11、PowerShell 5.1、管理员权限、OpenSSH Server；xray/jq/WinSW 与 geo 随包。
-
-## Configuration
-
-控制端使用 JSON 配置，设备端使用 `KEY=VALUE` 配置文件（Windows 使用 JSON）。所有键都有示例与 schema：
-
-- `config/config.example.json` + `config.schema.json`（分发包内）
-- `config/*.conf.example` + `*.schema.json`（设备端包内）
-
-最小示例（分发器）：
-
-```json
-{
-  "paths": { "state": "/var/lib/proxy-manager", "devices": "/etc/proxy-manager/devices.json" },
-  "ansible": { "inventory": "/etc/ansible/hosts" },
-  "sources": { "private_dir": "/var/lib/proxy-manager/secrets", "egress": { "mode": "none" } },
-  "distribute": { "parallel": 3, "wait_apply": 3600 }
-}
-```
-
-订阅地址与连接凭据不写入配置，由运行账户在私有目录中维护。
-
-## Documentation
-
-| 文档 | 内容 |
-|---|---|
-| [docs/distributor/INSTALL.md](docs/distributor/INSTALL.md) | 控制端安装与首轮分发 |
-| [docs/distributor/OPERATIONS.md](docs/distributor/OPERATIONS.md) | 运行、排障与状态查询 |
-| [docs/distributor/CONTRACT.md](docs/distributor/CONTRACT.md) | bundle、回执与退出码契约 |
-| [docs/linux/INSTALL.md](docs/linux/INSTALL.md) | Linux 设备端安装 |
-| [docs/android/INSTALL.md](docs/android/INSTALL.md) | Android 设备端安装 |
-| [docs/windows/INSTALL.md](docs/windows/INSTALL.md) | Windows 设备端安装 |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | 组件、数据流与部署形态 |
-
-## Build from source
-
-要求：`sh`、`python3`、`jq`、`zip`、`sha256sum`。仓库内 `vendor/` 已包含各平台运行时二进制；替换二进制后需重新构建。
-
-```shell
-git clone https://github.com/tuoPzf/proxy-manager.git
-cd proxy-manager
+```sh
 ./build.sh
 ```
 
-构建脚本会把共享核心注入分发器、重算各包 `MANIFEST`，并对归档做逐文件校验（内容、权限、无清单外文件），产物输出到 `out/`。
+产物输出到 `out/`，并生成 `out/SHA256SUMS`。归档不可复现：同一份源码重新构建会得到不同 sha，
+校验一律以当次 `SHA256SUMS` 为准。
 
-## Repository layout
+## 仓库结构
 
 ```text
 .
-├── build.sh              # 构建四个交付包
+├── build.sh              # 构建六个交付包
 ├── src/
-│   ├── common/           # 共享核心（jq/schema/采样/校验）
-│   ├── distributor/      # 控制端源码
-│   ├── linux/            # Linux 设备端源码
-│   ├── android/          # Android 设备端源码
-│   └── windows/          # Windows 设备端源码
-├── docs/                 # 安装、运维与契约文档
-├── packages/             # 构建好的四个包与校验文件
-├── ARCHITECTURE.md
-└── README.md
+│   ├── common/           # 共享核心（校验/采样/评分/快照）
+│   ├── distributor/      # 控制端
+│   ├── linux/            # Linux 设备端
+│   ├── android/          # Android 设备端
+│   ├── windows/          # Windows 设备端
+│   ├── relay/            # 可选中转落地
+│   └── egress/           # 可选订阅出口
+├── docs/                 # 交付说明、状态摘要、架构与构建文档
+├── NOTICE                # 第三方组件与许可
+├── LICENSE               # GPL-3.0
+└── README.md / README.en.md
 ```
+
+`vendor/` 与 `packages/` 已在 `.gitignore` 中，不随仓库发布。
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/DELIVERY-v1.1.md](docs/DELIVERY-v1.1.md) | 交付说明：包清单与校验、分工、安装顺序、测试数字、未验证项、回滚 |
+| [docs/STATUS-SUMMARY.md](docs/STATUS-SUMMARY.md) | 状态摘要：版本、测试、审计结论、遗留项 |
+| [docs/relay-architecture.md](docs/relay-architecture.md) | 中转层：链路、配置、探测与失败语义 |
+| [docs/egress-architecture.md](docs/egress-architecture.md) | 订阅出口：拓扑、组件、验证与回滚 |
+| [docs/BUILD.md](docs/BUILD.md) | 构建与 `vendor/` 布局 |
+| [src/distributor/docs/INSTALL.md](src/distributor/docs/INSTALL.md) | 控制端安装与首轮发布 |
+| [src/linux/docs/INSTALL.md](src/linux/docs/INSTALL.md) | Linux 设备端安装 |
+| [src/android/docs/INSTALL.md](src/android/docs/INSTALL.md) | Android 设备端安装 |
+| [src/windows/docs/INSTALL.md](src/windows/docs/INSTALL.md) | Windows 设备端安装 |
+| [src/relay/docs/INSTALL.md](src/relay/docs/INSTALL.md) | 中转服务器安装与验收 |
+| [src/egress/docs/INSTALL.md](src/egress/docs/INSTALL.md) | 订阅出口安装与验收 |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 组件、数据流与设备端契约 |
+
+## 第三方组件
+
+交付包随包携带以下组件，完整许可文本在包内 `licenses/`，来源与 sha256 记录在
+`licenses/BOM.md`（由 `vendor/SOURCES.json` 生成）：
+
+| 组件 | 版本 | 许可 |
+|---|---|---|
+| Xray-core | 26.3.27 | MPL-2.0 |
+| curl | 8.21.0（Linux）/ 8.23.0（Windows） | curl license（MIT 类） |
+| jq | 1.7.1 | MIT |
+| WinSW | 2.12.0 | MIT |
+| GeoIP / GeoSite 数据 | 随 Xray-core release | 由其上游条款约束 |
+
+详见 [NOTICE](NOTICE)。
+
+## 许可证
+
+本仓库自身代码以 **GNU General Public License v3.0** 发布，全文见 [LICENSE](LICENSE)。
+第三方组件仍适用各自许可，不因本仓库的 GPL-3.0 而改变。
 
 ## FAQ
 
@@ -175,14 +193,10 @@ cd proxy-manager
 不会。每台设备独立发布与回执，离线设备本轮跳过，其余设备照常更新。
 
 **订阅源不可用会怎样？**
-本轮记录该源失败并继续使用其它源；全部源失败时整轮记为失败，不生成快照。
+该源记为失败并继续使用其它源；全部源失败时整轮失败，不生成快照。
 
 **升级失败会留下半套文件吗？**
-升级按清单暂存、校验后提交，失败按 `manifest.before` 回放；回滚无法确认时保留现场并返回专用退出码。
+升级按清单暂存、校验后提交，失败按 `manifest.before` 回放；无法确认回滚边界时保留现场并返回专用退出码。
 
 **支持哪些代理协议？**
-由 xray 负责协议与传输，本项目只负责配置生成、分发与应用。
-
-## License
-
-[MIT](LICENSE)
+由 Xray 负责协议与传输，本项目只负责配置生成、分发与应用。

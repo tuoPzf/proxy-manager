@@ -1,0 +1,68 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "access": "none",
+    "error": "@ERROR_LOG@"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-egress",
+      "listen": "127.0.0.1",
+      "port": 20808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": false
+      },
+      "sniffing": {
+        "enabled": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "relay",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "relay.invalid",
+            "port": 1,
+            "method": "2022-blake3-aes-256-gcm",
+            "password": "REPLACED-AT-RENDER"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp"
+      }
+    },
+    {
+      "tag": "agent",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 10808
+          }
+        ]
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "port": "1-442,444-65535",
+        "outboundTag": "agent"
+      }
+    ]
+  }
+}

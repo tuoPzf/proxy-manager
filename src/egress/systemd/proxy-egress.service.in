@@ -1,0 +1,40 @@
+[Unit]
+Description=Dedicated subscription egress (SOCKS5 on loopback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PROXY_MANAGER_CONFIG=@CTL@
+Environment=PROXY_EGRESS_PROFILE=@PROFILE@
+Environment=PROXY_EGRESS_PORT=@PORT@
+Environment=PROXY_EGRESS_AGENT=@AGENT@
+Environment=PROXY_EGRESS_CONFIG=@CONFIG@
+Environment=PROXY_EGRESS_LOG=@LOG@
+Environment=PROXY_EGRESS_TEMPLATE=@TEMPLATE@
+ExecStartPre=@RENDER@
+ExecStart=@XRAY@ run -c @CONFIG@
+Restart=always
+RestartSec=5
+User=root
+UMask=0077
+
+# Hardening: the renderer may only rewrite its own config directory, Xray only
+# appends to its log. Everything else on the host stays read-only.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/etc/proxy-egress /var/log/proxy-egress
+LimitNOFILE=65535
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

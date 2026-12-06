@@ -149,6 +149,41 @@ def rules_errors:
   .pools | to_entries | group_by(.value.name)[] | select(length > 1)
   | .[] | issue(["pools", .key, "name"]; "duplicate-pool-name");
 
+# Per-device relay switches. Absent means off. An enabled entry must be
+# complete: either the controller-side profile reference (inventory) or the
+# fully resolved parameters (published bundle). "Enabled but nothing to dial"
+# is an error, never a silent downgrade to a direct chain.
+def nonempty_string: (type == "string") and (length > 0);
+def relay_params_errors($p; $path):
+  if ($p | type) != "object" then issue($path; "relay-incomplete")
+  elif (($p.host | nonempty_string) | not) then issue($path + ["host"]; "invalid-relay")
+  elif (($p.port | is_type("integer")) | not) or $p.port < 1 or $p.port > 65535
+    then issue($path + ["port"]; "invalid-relay")
+  elif $p.protocol != "shadowsocks" then issue($path + ["protocol"]; "invalid-relay")
+  # Only the method the relay template speaks is accepted.
+  elif $p.method != "2022-blake3-aes-256-gcm"
+    then issue($path + ["method"]; "invalid-relay")
+  # A 32-byte key is exactly 44 base64 characters: 43 data characters + '='.
+  elif (($p.password | type) != "string")
+       or (($p.password | test("\\A[A-Za-z0-9+/]{43}=\\z")) | not)
+    then issue($path + ["password"]; "invalid-relay")
+  elif $p.network != "tcp" then issue($path + ["network"]; "invalid-relay")
+  else empty end;
+def pool_relay_errors:
+  (.devices | to_entries[] | .key as $i
+   | .value | objects | (.pool_relays // {}) | to_entries[]
+   | .key as $pool | .value as $entry
+   | ["devices", $i, "pool_relays", $pool] as $path
+   | if ($pool | test("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$") | not)
+     then issue($path; "invalid-pool-name")
+     elif ($entry | type) != "object" then issue($path; "invalid-relay")
+     elif ($entry.enabled | type) != "boolean" then issue($path + ["enabled"]; "invalid-type")
+     elif ($entry.enabled | not) then empty
+     elif ($entry.relay | type) == "object"
+       then relay_params_errors($entry.relay; $path + ["relay"])
+     elif ($entry.profile | nonempty_string) then empty
+     else issue($path; "relay-incomplete") end);
+
 def verified_device_refs:
   [.devices[] | (.owner_rules, .inbounds, .dns) | objects | .ref // empty] | unique;
 
@@ -157,7 +192,7 @@ def validate_input($kind; $schema):
   [validate_schema($schema; $schema; [])] as $structural
   | (if $structural != [] then $structural
      elif $kind == "snapshot" then [snapshot_errors]
-     elif $kind == "devices" then [inventory_errors]
+     elif $kind == "devices" then [inventory_errors, pool_relay_errors]
      elif $kind == "rules" then [rules_errors]
      else [] end)
     as $errors

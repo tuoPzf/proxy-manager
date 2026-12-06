@@ -1,0 +1,34 @@
+[Unit]
+Description=Proxy relay (Shadowsocks 2022 ingress, TCP/443 egress only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=proxy-relay
+Group=proxy-relay
+ExecStart=@XRAY@ run -c @CONFIG@
+@FIREWALL_PRE@
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+UMask=0077
+
+# Hardening: the process owns nothing outside its config, binary and log.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+# AF_NETLINK is needed by the nft ExecStartPre; Xray itself uses INET/INET6/UNIX.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/log/proxy-relay
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

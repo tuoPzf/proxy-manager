@@ -12,9 +12,10 @@ Rules for this file:
   package root, schedule or any other host-specific value lives here: all of
   them are keys of ``config/config.example.json`` and are validated by
   ``config/config.schema.json``. A host value in this module would be a bug.
-* Shell and PowerShell code never repeat these literals. They source the
-  generated files under ``lib/generated`` instead, and ``lib/generate.py
-  --check`` fails the build when those files drift from this module.
+* The v1.1 publish vocabulary (attempt ids, stage/bundle names, outcome
+  tokens, exit codes) lives in ``lib/v11/publish.py``, which the stage-A tests
+  import on its own; the generated files under ``lib/generated`` remain the
+  machine-readable mirror produced by ``lib/generate.py --check``.
 """
 
 SCHEMA_VERSION = 1
@@ -77,7 +78,7 @@ SNAPSHOT_ERRORS = frozenset((
     'arguments', 'devices-ref-forbidden', 'internal-error', 'invalid-devices',
     'invalid-generated-snapshot', 'invalid-measurements', 'invalid-publication',
     'invalid-rules', 'invalid-source', 'invalid-source-id', 'invalid-tag',
-    'invalid-version', 'local-device-unavailable', 'merge-failed',
+    'invalid-version', 'merge-failed', 'missing-vendor-xray',
     'missing-directory', 'missing-version-file', 'no-eligible-nodes',
     'no-nodes', 'no-sources', 'publish', 'publish-stage', 'rank-failed',
     'sampling-fault', 'selection-failed', 'staging-failed',
@@ -120,13 +121,10 @@ STATE_APPLIED_RECORD = 'applied.json'
 STATE_PENDING = 'pending.json'
 STATUS_OPERATION_LOCK = 'operation.lock'
 STATUS_LOCK_DIR = 'operation.lock.d'
-#: Device-side lock helper, in the order the Android publisher probes it. The
-#: current agent package ships ``lib/lock.sh``; ``DISTRIBUTOR_LOCKUTIL_RELATIVE``
-#: is the publisher's own copy for packages that predate the merge. Both expose
-#: ``lock_acquire PATH TMP-PARENT`` and ``lock_release PATH`` and read the
-#: BusyBox binary from ``BUSYBOX_BIN``.
+#: Device-side lock helper. Every current agent package ships ``lib/lock.sh``;
+#: the publisher uses only this file. It exposes ``lock_acquire PATH TMP-PARENT``
+#: and ``lock_release PATH`` and reads the BusyBox binary from ``BUSYBOX_BIN``.
 DEVICE_LOCK_RELATIVE = 'lib/lock.sh'
-DEVICE_LOCKUTIL_RELATIVE = 'platform/android/lockutil.sh'
 WINDOWS_LOCK_FILE = 'inbox.lock'
 WINDOWS_PENDING_RECORD = 'publish-pending.json'
 WINDOWS_DONE_RECORD = 'publish-done.json'

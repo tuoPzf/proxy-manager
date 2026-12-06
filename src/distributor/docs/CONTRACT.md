@@ -1,6 +1,6 @@
 # 契约
 
-本文件是控制端与设备端 agent 包（Linux、Android、Windows）之间的接口。机器可读定义在 `lib/contract.py`；shell 与 PowerShell 发布器只消费 `lib/generated` 下的生成副本，从不使用自己的字面量。
+本文件是控制端与设备端 agent 包（Linux、Android、Windows）之间的接口。机器可读定义在 `lib/contract.py`；v1.1 发布器（`lib/v11/publish.py` 与两个平台提交脚本）的参数、顺序与退出码即本契约，`lib/generated` 是随包安装的生成副本。
 
 ## 1. bundle 与快照文档
 
@@ -34,43 +34,33 @@
 
 ## 2. 收件箱协议
 
-设备包拥有 `<package>/inbox` 与 `<package>/state`。发布方写，agent 消费。
+设备包拥有 `<package>/inbox` 与 `<package>/state`。控制器写，agent 消费；两边都不再使用 `.ready` / `.attempted`。
 
 | 路径 | 写入方 | 含义 |
 | --- | --- | --- |
-| `inbox/snapshot.json`、`inbox/devices.json`、`inbox/rules.json` | 发布方 | 当前 bundle |
-| `inbox/.attempted` | 发布方 | 该 bundle 由一次可能未完成应用的尝试发布 |
-| `inbox/.ready` | 发布方，最后 | 完整 bundle 已就位 |
-| `state/pending.json` | agent | 有 apply 正在进行 |
-| `state/last_result` | agent | 上一次 apply 的终态结果 |
-| `state/applied.json` | agent | `applied_snapshot_id`、`last_result`、`last_error` |
-| `state/operation.lock`（POSIX） | 发布方 | 包住切换的 `flock` 保护 |
-| `state/operation.lock.d`（Android） | 发布方 | 所有权记录锁目录 |
-| Windows：`state\inbox.lock`、`state\publish-pending.json`、`state\publish-done.json` | 发布方 | Windows 保护锁与意图记录 |
+| `inbox/.stage-<attempt>` | 控制器 | 私有暂存目录（0700），上传四个文件、`bundle.json.tmp` 与提交脚本 |
+| `inbox/bundle-<snapshot>-<attempt>/` | 控制器 | 已提交的 bundle；`bundle.json` 是唯一的提交标记 |
+| `state/receipts/<attempt>.json` | agent | 该 attempt 的终态回执 |
+| `state/pending.json`、`state/applied.json`、`state/claim.json` | agent | 设备事务记录（见设备包自身契约） |
 
-### 领取规则（三个平台完全一致）
+### 提交顺序（三个平台完全一致）
 
-1. 发布方取得平台锁；`.ready` 或 `state/pending.json` 存在时以退出 `75` 拒绝。
-2. 若 `.attempted` 存在，读取设备的上次结果。只有终态值才清除标记，其他情况以退出 `75` 拒绝。Windows 上该拒绝报告为 `PUBLISH-ERROR:inbox-busy` 而不是数字码，含义相同。
-3. 切换之后发布方先写 `.attempted`，再写 `.ready`。`.ready` 之前的失败只移除本次尝试的临时文件。
+1. 控制器创建私有 stage；同名已存在即失败，不覆盖。
+2. 上传 `snapshot.json`、`devices.json`、`rules.json`、`run.json`、`bundle.json.tmp` 与提交脚本。
+3. 设备端逐文件校验 `sha256` 与大小，并用 stage 中的字节独立重算 `bundle_digest`（`name NUL size NUL content NUL ...`、`device=ID NUL`、`engine=VER NUL`）。
+4. 设备端把 `bundle.json.tmp` 提升为 stage 内的 `bundle.json`，`mkdir` `bundle-<snapshot>-<attempt>`。
+5. 逐文件移动并复核哈希；`bundle.json` 最后移动，这就是提交点。
+6. 提交点之前任何失败都是 `PUBLISH-ERROR:<token>`；提交点之后的 flush 失败是 `PUBLISH-COMMITTED-UNKNOWN:<attempt>`，bundle 仍可被领取，绝不记为未投递。
+
+attempt 在四个位置统一为小写 UUIDv4（`[0-9a-f]{8}-[0-9a-f]{4}-4...`）；attempt 只能使用一次，已有回执的 attempt 被拒绝（`attempt-collision`）。
+
+### 控制端屏障
+
+未解决的一次投递记录在 `<state>/publish/_inflight/<device>.json`，并由同一目录下的 `flock` 串行化。存在未解决屏障时该设备的新 attempt 直接得到 `redelivery-blocked`；另一进程正在发布同一设备时得到 `device-busy`。屏障只在读到匹配的终态回执后清除。
 
 终态值（`contract.TERMINAL_APPLY`）：`applied`、`applied-degraded`、`failed`、`skipped`、`disabled`。
 
 成功轮次接受的值（`contract.ACCEPTED_APPLY`）：`applied`、`applied-degraded`、`skipped`。
-
-### 设备端锁辅助（Android）
-
-发布方用与 agent 相同的所有权记录实现取得 `state/operation.lock.d`，因此发布与 apply 不会重叠。支持两种设备布局，对外接口相同：
-
-| 布局 | 路径 | 函数 |
-| --- | --- | --- |
-| 当前 agent 包 | `<package>/lib/lock.sh` | `lock_acquire PATH TMP-PARENT`、`lock_release PATH` |
-| 较早的包 | `<package>/platform/android/lockutil.sh` | 同名同参数 |
-
-- 先探测 `lib/lock.sh`；`lockutil.sh` 是发布方为 agent 锁合并之前安装的包携带的回退实现。
-- 两者都从 `BUSYBOX_BIN` 读取 BusyBox 二进制，该变量由发布方从 `platform.android.busybox` 导出。
-- 发布方固定调用形态（`lock_acquire <lock> <state-dir>`、`lock_release <lock>`）；两个文件都不存在时，它在上传或领取任何内容之前以 `PUBLISH-ERROR:stage-invalid` 拒绝。
-- 未来若签名不同，需要在 `publish-android.sh` 内适配；此处的线上契约仍是"任何收件箱写入之前取锁，退出时释放"。
 
 ## 3. 回执
 
@@ -114,16 +104,23 @@
 
 ## 5. 发布器输出
 
-发布器从不向控制器打印自由格式诊断。
+设备端提交脚本从不向控制器打印自由格式诊断。
 
-- 失败：stderr 上的 `PUBLISH-ERROR:<token>`，外加非零退出码。
-- 已提交但清理未完成（Windows）：`PUBLISH-WARN:cleanup-unconfirmed`，退出 `10`。
+- 成功：stdout 上的 `PUBLISH-OK:<attempt>`，退出 `0`。
+- 提交点之前失败：stderr 上的 `PUBLISH-ERROR:<token>`，退出 `1`。
+- 提交点之后 flush 失败：stderr 上的 `PUBLISH-COMMITTED-UNKNOWN:<attempt>`，退出 `1`。
 
-白名单代码：
+白名单代码（`lib/v11/publish.py` 的 `PUBLISH_ERROR_TOKENS`）：
 
-`publish-interrupted`、`restore-unconfirmed`、`stage-owner-set-failed`、`stage-acl-invalid`、`backup-exists`、`inbox-busy`、`stage-invalid`、`publish-failed`。
+`invalid-input`、`publish-failed`、`attempt-collision`、`bundle-exists`、`hash-mismatch`、`hash-failed`、`missing-file`、`missing-manifest`、`invalid-manifest`、`device-mismatch`、`snapshot-mismatch`、`move-failed`、`commit-failed`、`invalid-inbox`、`invalid-stage`、`receipt-unreadable`、`jq-missing`、`invalid-snapshot`、`invalid-attempt`、`invalid-device`、`sync-failed`、`size-failed`、`size-mismatch`、`digest-failed`、`digest-mismatch`、`sync-mode-invalid`。
 
-其他任何代码都被控制器归约为 `publish-failed`。
+其他任何代码都被控制器归约为 `publish-failed`；空输出或连接断开不是"未投递"，而是 `committed-unknown`。
+
+设备端提交脚本只接受 `--jq <绝对路径>`：这是设备条目 `paths.jq` 里配置的 jq（三种平台都由 `platform.<platform>.jq` 生成；`paths.jq` 必填，缺失即 `invalid-device`，不再从包根推导）。控制器发布前先在设备上执行一次 `test -x`，不存在或不可执行即 `jq-missing`，且不创建 stage；脚本内部也只接受绝对路径，不再通过远端 `PATH` 查找 jq。
+
+首轮回执与持久结算使用同一套校验（`receipt_settles`：schema、终态、attempt/device/snapshot/bundle_digest、失败原因枚举）。只有校验通过并完成持久结算（先写投递记录，再清屏障）才报告应用结果；格式合法但 digest 或字段不符的回执按"未回执"处理，屏障保留。
+
+控制端把 v1.1 结果映射到回执：`published` 保持 `published`（应用结果未观测时为 `unknown`）；`committed-unknown` 记 `publish_status=unknown`、`error=committed-unknown`；`redelivery-blocked` 与 `device-busy` 记 `publish_status=failed` 和同名 `error`。报告为已应用前会再读一次设备回执并用同一校验确认，确认不了则降级为 `apply_status=unknown`、`error=receipt-unverified`。
 
 ## 6. 退出码
 
@@ -162,9 +159,9 @@
 
 ## 8. Windows 发布器细节
 
-Windows 包保持同样的收件箱/领取契约，只是文件名不同，并多一条恢复记录：
+Windows 使用 `platform/windows/publish-device-v11.ps1`，与 POSIX 的 `publish-device-v11.sh` 参数、字段、顺序与退出码完全一致：
 
-- 提交点是"阶段目录 rename 到收件箱"。
-- rename 之前写 `state\publish-pending.json`，之后写 `state\publish-done.json`。pending 记录没有相等的 done 记录时，下一次运行以 `publish-interrupted` 停止。
-- 提交前回滚从 `inbox-old-<stage-id>` 恢复上一份收件箱；无法证明恢复成功时保留 pending 记录，运行报告 `restore-unconfirmed`。
-- 越过提交点之后只有清理可能失败；它报告为 `PUBLISH-WARN:cleanup-unconfirmed`、退出 `10`，绝不记为发布失败。
+- 控制器用 `scp` 上传同一组文件，用 `ssh ... powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64>` 执行提交脚本。
+- 同样校验 stage 名（`<inbox>\.stage-<attempt>`）、四个唯一文件名、`bundle.json.tmp` 中的 sha256 与大小，并独立重算 `bundle_digest`。
+- 同样先建 `bundle-<snapshot>-<attempt>` 占位目录、逐文件移动与复核，`bundle.json` 最后移动；`PUBLISH-OK` / `PUBLISH-ERROR` / `PUBLISH-COMMITTED-UNKNOWN` 与退出 `0/1/2` 不变。
+- Windows 没有可移植的目录 flush：每个被移动的文件用 `FileStream.Flush($true)` 强制落盘，目录项由 NTFS 日志保证；文件 flush 失败在提交点之后即报告 `committed-unknown`。

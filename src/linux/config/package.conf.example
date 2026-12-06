@@ -10,16 +10,18 @@
 # and binary layout before changing XRAY_UNIT or XRAY_CONFIG.
 
 # Absolute root of the installed package. All package code lives below it.
-PREFIX=/opt/proxy-package
+PREFIX=/opt/proxy-manager
 
 # Package state: applied.json, last-good.json, pending.json, device-id, locks.
 # Must live below PREFIX; the directory is created 0700 root and is the only
 # writable location for the runtime.
-STATE_DIR=/opt/proxy-package/state
+STATE_DIR=/opt/proxy-manager/state
 
-# Where a controller publishes snapshot.json, rules.json, devices.json and the
-# .ready marker. Written only by the controller; the package reads it.
-INBOX_DIR=/opt/proxy-package/inbox
+# Where a controller publishes one bundle directory per attempt:
+# bundle-<snapshot>-<attempt>/ with snapshot.json, devices.json, rules.json and
+# run.json, plus the bundle.json commit marker written last. Written only by the
+# controller; the package claims at most one committed bundle per apply.
+INBOX_DIR=/opt/proxy-manager/inbox
 
 # Guard log directory (the guard unit appends guard.log here; logrotate is
 # rendered into LOGROTATE_DIR).
@@ -28,9 +30,19 @@ LOG_DIR=/var/log/proxy-package
 # The live Xray configuration this package owns and replaces transactionally.
 XRAY_CONFIG=/usr/local/etc/xray/config.json
 
-# Directory holding Xray's geo assets (geoip.dat, geosite.dat). With
-# --with-binaries (the default) bin/install.sh publishes them here and renders
-# XRAY_ASSET_DROPIN below so the running Xray unit finds them.
+# Immutable base config the v1.1 transaction engine builds every generation
+# from. bin/install.sh generates it from core/base-config.jq when it is missing
+# and validates it with `xray run -test`; an existing file is kept (or adopted
+# with --adopt-base). The running service reads a generation config, never this
+# file directly.
+BASE_CONFIG=/opt/proxy-manager/config/base.json
+
+# Directory holding Xray's geo assets (geoip.dat, geosite.dat). A bundled
+# install (--with-binaries, the default) does not write this path: it publishes
+# the packaged copies under $PREFIX/share/xray (derived from PREFIX) and renders
+# XRAY_ASSET_DROPIN to point there, so a host that already has a system Xray
+# asset directory is never touched. The value below is used as written with
+# --without-binaries or --replace-binaries (the copies must already exist).
 XRAY_ASSET_DIR=/usr/local/share/xray
 
 # systemd drop-in for the Xray unit that exports XRAY_LOCATION_ASSET. Written
@@ -40,6 +52,18 @@ XRAY_ASSET_DIR=/usr/local/share/xray
 XRAY_ASSET_DROPIN=/etc/systemd/system/xray.service.d/10-proxy-manager-assets.conf
 
 # Executables. Absolute paths only; nothing is resolved through PATH.
+#
+# With --with-binaries (the default) the packaged xray/jq/curl are published
+# under $PREFIX/bin and the *installed* configuration is rendered to name them
+# there; the values below are then placeholders and are never written to. That
+# is why a first install cannot fail because /usr/bin/jq or /usr/bin/curl
+# already exists, and why nothing outside PREFIX is touched.
+#
+# --without-binaries uses these values as written and requires every one of
+# XRAY_BIN/JQ_BIN/CURL_BIN to exist and be executable (the system copies).
+# --replace-binaries also uses them as written, including paths outside PREFIX,
+# but overwriting such a file still requires the identity record of this
+# installation, so it cannot adopt a foreign system file on a first install.
 XRAY_BIN=/usr/local/bin/xray
 JQ_BIN=/usr/bin/jq
 CURL_BIN=/usr/bin/curl
@@ -54,7 +78,10 @@ SYSTEMCTL_BIN=/usr/bin/systemctl
 SYSTEMD_UNIT_DIR=/etc/systemd/system
 LOGROTATE_DIR=/etc/logrotate.d
 
-# Xray must already be a unit named here; this package never creates it.
+# Xray unit name. If it does not exist, bin/install.sh creates it from the
+# package template and runs `systemctl enable --now`; an existing unit is only
+# upgraded when this installation's record proves its identity, otherwise the
+# install refuses until --adopt-service is given.
 XRAY_UNIT=xray.service
 
 # Prefix of the units this package owns: UNIT_PREFIX.service (guard),

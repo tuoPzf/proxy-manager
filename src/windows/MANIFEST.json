@@ -1,62 +1,98 @@
 {
-  "version": "0.2.0",
-  "generated_by": "deliver/src/windows",
+  "binaries": [
+    {
+      "name": "winsw.exe",
+      "path": "{paths.bin}\\winsw.exe",
+      "required": true,
+      "source": "https://github.com/winsw/winsw/releases"
+    },
+    {
+      "name": "xray.exe",
+      "path": "{paths.bin}\\xray.exe",
+      "required": true,
+      "source": "https://github.com/XTLS/Xray-core/releases"
+    },
+    {
+      "name": "jq.exe",
+      "path": "{paths.bin}\\jq.exe",
+      "required": true,
+      "source": "https://github.com/jqlang/jq/releases"
+    },
+    {
+      "name": "curl.exe",
+      "path": "{paths.bin}\\curl.exe",
+      "required": true,
+      "source": "https://curl.se/windows/"
+    }
+  ],
   "files": [
     {
       "path": "VERSION",
-      "sha256": "1f930dd1f133c1f97a94fe3acb8db34372cf4c01ffdb2b3ff4ca72f9494121e9"
+      "sha256": "1575e1af4a95f12f70b4ee6a6adce8160953d93ea17dc2611b90883ccc3ad3b8"
     },
     {
-      "path": "config/package.config.example.json",
-      "sha256": "ae0c1464d566608ff25beaa20b1a5db0da59542ebdfdedf81c831ef66a29ad7b"
-    },
-    {
-      "path": "config/package.config.schema.json",
-      "sha256": "6dfac3d68193d9cdc5a6b860c304c743b81f0d1cc71e8e5f9c84d6f388d05648"
-    },
-    {
-      "path": "docs/INSTALL.md",
-      "sha256": "a83095842dbb2e0efec996d37869d035cc9a5e0645d91b27051d8b6437b7dfab"
-    },
-    {
-      "path": "docs/README.md",
-      "sha256": "4b6913d5a71601a974e7d0261d9ecee655150621fb38857b9fed107f7b696cff"
-    },
-    {
-      "path": "docs/UPGRADE.md",
-      "sha256": "4066b013f289aad37412adbc48f91ebe77ebf3975c2bd9b3435270cbeb3dc3a2"
+      "path": "apply.ps1",
+      "sha256": "10e929b5bdd07136ad5cb356e28e77eb27ed1412e9fecab14f4fa88eb8c22e3b"
     },
     {
       "path": "install.ps1",
-      "sha256": "ad0a98c3423435e49ab7c202f15d25d4b1359d4defb463b89e36fb0d4ea57326"
+      "sha256": "6c60358fb4bd3d152c679ca2d65615259964275178add2a8b051aa7d914b1026"
+    },
+    {
+      "path": "status.ps1",
+      "sha256": "50ba476bd3b8135cd6eb4c8777f523d0ca592a856cb5bc27df1f9ca3490e0f5f"
+    },
+    {
+      "path": "uninstall.ps1",
+      "sha256": "042a2c89178f3963ca596b9d5a787792bebc1fdaa2cdc9b3549ce458459a456a"
+    },
+    {
+      "path": "upgrade.ps1",
+      "sha256": "1dfe6a62f1de91bde118d3ace49d39cec411395acd8ca269d552c1e746b0436e"
+    },
+    {
+      "path": "config/package.config.example.json",
+      "sha256": "5e2ca97bc741ccb5ad3d0a6f015be82e29632610cf57c40f48a5808c60912c19"
+    },
+    {
+      "path": "config/package.config.schema.json",
+      "sha256": "4f72856087db9737c4bb44d253259dc267626c5a2ae667e0a5f9593c8084143c"
+    },
+    {
+      "path": "docs/INSTALL.md",
+      "sha256": "15279323b68dd484d013997a5621cac7616d3581d164479ca8ee126b6f5c04d6"
+    },
+    {
+      "path": "docs/README.md",
+      "sha256": "8e452b83553e3ecd0177bddf289c31f5383078098d442a32022055a1797b4f36"
+    },
+    {
+      "path": "docs/UPGRADE.md",
+      "sha256": "5fd28dc66d11f8b664c0e6ba2db479a8b787353e247a583765e7073690274eb6"
     },
     {
       "path": "lib/acl.ps1",
       "sha256": "55dc848dd0d634f2fe107cbcc69892822ba3310dc68087ff9e0aeeb7c42a6c00"
     },
     {
-      "path": "lib/apply.ps1",
-      "sha256": "4f3d31076fefe449ef132ab446e6f124d24bbb4f82926216e1fd0fa78af96b47"
-    },
-    {
       "path": "lib/health.ps1",
-      "sha256": "7f4af2ea6fa738c9a9b50beaca26a76e03549743b2e8b3776902cb4c18fcb787"
+      "sha256": "85adb8b2cde7c7439d057fe7ad71c6e0534589f240cc03106e6b6f7b08783bad"
     },
     {
-      "path": "lib/inbox.ps1",
-      "sha256": "e968c9115c5ac6b2df96d4fc35c5e3bff672444dbabf428f73c6e78a49069024"
+      "path": "lib/paths.ps1",
+      "sha256": "337d58f827da12d962481c4958ccf2114a6614e1526e8d90ad8be6b5308fb351"
     },
     {
-      "path": "lib/jq-helper.ps1",
-      "sha256": "6fd7f0e34399dd2525eb03b6571cbed4c4b7699ebb57dbf94241197bdd116bf2"
+      "path": "lib/supervisor.ps1",
+      "sha256": "8371eb49318e3a12bb187cbd1983708e3f73d909109a6ace2f5ad5f9fb7622a6"
     },
     {
       "path": "lib/jq/MANIFEST.sha256",
-      "sha256": "e0ac9d6c510538abee24e1c04bbeaaaf5f794b5b68a318c78493448dc55136cd"
+      "sha256": "b476408ea851b8dab8cd15868941caeca13654ed4f972763f904c88b319467ad"
     },
     {
       "path": "lib/jq/build.jq",
-      "sha256": "6ab4c5f70ef671cd72bd14d818e1377de81e2de17993a4c85fe89d9ac385c4cf"
+      "sha256": "57115f24e77021c76a1322e523dd552304e2c3125e5f5798d6fea1e40d7a340c"
     },
     {
       "path": "lib/jq/canonical-json.jq",
@@ -64,89 +100,104 @@
     },
     {
       "path": "lib/jq/health-plan.jq",
-      "sha256": "11b23f6141d33d5419dc1ed4569207947c7a8213e43cbe4d95766220309b18ba"
+      "sha256": "983792d76a64a4dbea0e1d6bf39fb7df49bfe559ed82d3fc8d740d4417a16305"
     },
     {
       "path": "lib/jq/health-port.jq",
       "sha256": "781b5efcbba25d812c420d9d0fd905af385abe95dd6a3e996d69ede4ed7a9aaa"
     },
     {
+      "path": "lib/jq/measure-fill.jq",
+      "sha256": "2c0069d5cda8c24cd5cca5334726b3d9acfdcd8e9a8d65a10479bd2f5e462695"
+    },
+    {
+      "path": "lib/jq/measure-plan.jq",
+      "sha256": "45be9a9806a6b4f5700b7e85aac59fee9a91863020bcc059392ae40caab36559"
+    },
+    {
+      "path": "lib/jq/measure-probe.jq",
+      "sha256": "ab845f1121ecfc9ea5908dfb942f0df1b8656253f883c9158fd5c9ef3f334bcf"
+    },
+    {
+      "path": "lib/jq/measure-rank.jq",
+      "sha256": "dfdd7a1ffcc9a63738f02e59cf5f4256399eb362a6784d041857e7284f5e9c52"
+    },
+    {
+      "path": "lib/jq/measure-row.jq",
+      "sha256": "046ea20252912731e200317c62cd4549fa3fcd4b0f8d48b77c8b6a9a8d50f693"
+    },
+    {
+      "path": "lib/jq/validate-input.jq",
+      "sha256": "c81e89a4035d1faee8f4574ce2f8d4004874b5f5b3a7c7538109bcfa6a6d227d"
+    },
+    {
       "path": "lib/jq/schema/devices.schema.json",
-      "sha256": "e38acc4444fd4e8f3bcd2754434174d57c98200d4de5457a6926e09504421168"
+      "sha256": "f57bc0e6ed84cd227f7c9ce1e716ec5c1d41deb2c6ebe527c84ec405faeef4bf"
     },
     {
       "path": "lib/jq/schema/rules.schema.json",
-      "sha256": "e08f9230a4dca59f10173584b382fe64e34df35fc4851c309fda116506bcc18e"
+      "sha256": "4609775caf4018cdc959ffd3e964ab7c34b98abd58babd19275a6c121144e019"
     },
     {
       "path": "lib/jq/schema/snapshot.schema.json",
       "sha256": "1fca910f535fab4e57ef14dcfe9a372f8ce5a9282f649ced4279e4be4a6d2f27"
     },
     {
-      "path": "lib/jq/score.jq",
-      "sha256": "cba046e7a062ba798649feb9c3c1d63aef396feb3bc93b85c8ba32484ef5f0ca"
+      "path": "lib/v11/apply.ps1",
+      "sha256": "bbc7643b4de43266dcaefcbe5251ddcdbfe3cc9e9ec0d2be4d2b0bd4e3fd2a1f"
     },
     {
-      "path": "lib/jq/validate-input.jq",
-      "sha256": "baacdfa3f096bae1d7969378313832274b758751da763327338b868244164886"
+      "path": "lib/v11/digest.ps1",
+      "sha256": "3815be3925b452790dddbc6598219ee48f1e12ba50e734152ef3a8b5d3a6eab6"
     },
     {
-      "path": "lib/paths.ps1",
-      "sha256": "4f6a991bccbe12991a7658ff0bb15c2aa4140b9063e191a58b3f0b4dee683acf"
+      "path": "lib/v11/fileid.ps1",
+      "sha256": "8cc1b5904b437ac90320c0bf285fac71f27931c78ebbe002f7426e83049d18ef"
     },
     {
-      "path": "lib/sample.ps1",
-      "sha256": "8f9a0c01203973cdde229d881d5e9dad6e0e1a4c679895bacca1c147d9e43746"
+      "path": "lib/v11/lock.ps1",
+      "sha256": "0ea6f5b1958469a10fbaaaf76c5fb4a9e46bd6e03a0e5b649af2b7fcc5b6d4d6"
     },
     {
-      "path": "lib/supervisor.ps1",
-      "sha256": "ff717422adbfe2d90d1491286372f34736e80284665d182caf192db69fbe2f4d"
+      "path": "lib/v11/service.ps1",
+      "sha256": "44e59bac7c9943752781387701c06149a6af61a04290ad7655d17fff6839629f"
     },
     {
-      "path": "platform/windows/reload.ps1",
-      "sha256": "d3340eb3f3084b4c12e75bd2aa59155d3b5273a5bb05dddf8f7d3b4f46a5928e"
+      "path": "lib/v11/state.ps1",
+      "sha256": "99e39fa121e8e316a4d9a73b3981f0a947e3f380cfd24509850c2823b5218b75"
+    },
+    {
+      "path": "licenses/BOM.md",
+      "sha256": "15a6aad8cf83673af6bc2421f42a50334d212f89a358d45079a943f879886081"
+    },
+    {
+      "path": "licenses/LICENSE-WinSW-MIT.txt",
+      "sha256": "1cdf703c10a70e5973bf3acf2a5eeabe7746237155b92db2034aeae26fdf7802"
+    },
+    {
+      "path": "licenses/LICENSE-Xray-MPL-2.0.txt",
+      "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
+    },
+    {
+      "path": "licenses/LICENSE-curl.txt",
+      "sha256": "82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681"
+    },
+    {
+      "path": "licenses/LICENSE-jq-MIT.txt",
+      "sha256": "10e974638a41fadfd72357f2f3a4325e20b856c563365128f72feaa406f8c92d"
     },
     {
       "path": "platform/windows/service.xml.tmpl",
-      "sha256": "d347c31e33fa0e3e98b2116d0f83ddda40d32ef02f3e234b9fb261ac9fd9741a"
+      "sha256": "b40628471f7a6df4cf936058f594012e04a58070fe6df647a1bc8891a6e7ad3d"
     },
     {
-      "path": "status.ps1",
-      "sha256": "0d6d969649914dbf83ed63931f416dde601ff40db92865bdd8abc69fc3542a57"
+      "path": "platform/windows/v11-hooks.ps1",
+      "sha256": "8bffba1e991a88e32d6a3ecc62af9ca8d40d5870a115a1019fc9e370777d7f7e"
     },
     {
-      "path": "uninstall.ps1",
-      "sha256": "dcfcc5882a02caef62011696fa78a1cb965bbe2258689ef9ec9291eb2f4a232c"
-    },
-    {
-      "path": "upgrade.ps1",
-      "sha256": "8541e902d06a77c78f1c92da28f511c9b1b585e16c0055af17cb05209d42a195"
+      "path": "tests/run_windows_v11_tests.py",
+      "sha256": "bda923a04a9923699f3227b477e191473188ab2aafec8bbfe4936a74c00bbefc"
     }
   ],
-  "binaries": [
-    {
-      "name": "winsw.exe",
-      "required": true,
-      "path": "{paths.bin}\\winsw.exe",
-      "source": "https://github.com/winsw/winsw/releases"
-    },
-    {
-      "name": "xray.exe",
-      "required": true,
-      "path": "{paths.bin}\\xray.exe",
-      "source": "https://github.com/XTLS/Xray-core/releases"
-    },
-    {
-      "name": "jq.exe",
-      "required": true,
-      "path": "{paths.bin}\\jq.exe",
-      "source": "https://github.com/jqlang/jq/releases"
-    },
-    {
-      "name": "curl.exe",
-      "required": true,
-      "path": "{paths.bin}\\curl.exe",
-      "source": "https://curl.se/windows/"
-    }
-  ]
+  "version": "1.1.0"
 }

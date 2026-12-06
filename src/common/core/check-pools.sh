@@ -1,10 +1,18 @@
 #!/bin/sh
 # Usage: check-pools.sh CONFIG RULES [socks5h://127.0.0.1:PORT]
-# Read-only. Three exit states, same as platform/windows/health.ps1:
+# Read-only. Three exit states:
 #   0 = every enabled pool was proved by its own probe (and the local rule);
-#   2 = degraded: some populated pool is unverified (no pool-owned probe
-#       evidence), or a fallback / fail-closed pool is empty by design;
-#   1 = a real failure (probe unreachable or answered wrongly, invalid input).
+#   2 = degraded, *only* for a provable expected fail-closed empty pool: a
+#       pool that is structurally empty and routed to its own blackhole
+#       outbound (mode=blocked) while the local probe still answers. The pool
+#       status lines (SITE ... mode=blocked status=empty) are the evidence;
+#   1 = a real failure: the local probe failed, a populated pool could not be
+#       proved by its own path (unverified), or a probe was unreachable or
+#       answered wrongly. A populated pool that cannot be proven is *never*
+#       degraded - it is a failure that rolls the candidate back.
+# A fallback pool (no site rule, traffic really goes to auto) is not an empty
+# fail-closed pool: when the auto probe answers it is reported as fallback and
+# does not degrade the run.
 # HEALTH/POOLS/PROTECTED retain the v2 shape; SITE adds one line per pool and
 # UNVERIFIED lists the populated pools that 0 could not stand for.
 # Diversity is unverified (0 lower bound).
@@ -12,6 +20,8 @@
 # Probe paths, in order of preference:
 #   - populated pool with a pm:probe:<name> path ahead of pm:health: the pool's
 #     own balancer carries the probe, so a 200 proves that pool is usable.
+#   - populated pool with filter:none has no site gate by design, so it has no
+#     probe path on purpose: it is reported "unfiltered" and is not a fault.
 #   - populated pool without that path: reported as unverified, never healthy,
 #     so the check is degraded (2) instead of claiming a clean 0.
 #     The auto health listener cannot stand in for a site pool.
@@ -54,7 +64,7 @@ plan=$("$JQ" -er --slurpfile r "$rules" '
      | [$c.routing.rules[] | select(.ruleTag==("pm:probe:"+$n))] as $pr
      | if ($rule|length)==0 then
          if ($s.empty_policy // "fallback") == "block" then error("missing fail-closed site rule")
-         else {name:$n,mode:"fallback",probe:"auto",num:0} end
+         else {name:$n,mode:"fallback",probe:"auto",num:0,filter:($s.filter // "site")} end
        elif ($rule|length)!=1 then error("invalid site rule count")
        elif (($rule[0]|keys) - ["type","domain","balancerTag","outboundTag","ruleTag"] | length)!=0
        then error("invalid site rule shape")
@@ -64,20 +74,22 @@ plan=$("$JQ" -er --slurpfile r "$rules" '
          elif ($b[0].selector|type)!="array" or ($b[0].selector|length)==0 then error("invalid selector")
          elif ([$b[0].selector[]|strings]|sort) != ([$m[].tag]|sort) then error("selector does not cover members")
          elif ($b[0].strategy.type // "") != "leastPing" then error("invalid balancer strategy")
-         elif ($pr|length)==0 then {name:$n,mode:"populated",probe:"none",num:($m|length)}
+         elif ($pr|length)==0 then {name:$n,mode:"populated",probe:"none",num:($m|length),
+           filter:($s.filter // "site")}
          elif ($pr|length)!=1
            or $pr[0].inboundTag != ["pm-health-socks"]
            or $pr[0].balancerTag != $n
            or $pr[0].domain != $rule[0].domain
            or ([$c.routing.rules[] | .ruleTag] | index("pm:probe:"+$n)) >= $health_ix
          then error("invalid probe path")
-         else {name:$n,mode:"populated",probe:"path",num:($m|length)} end
+         else {name:$n,mode:"populated",probe:"path",num:($m|length),
+           filter:($s.filter // "site")} end
        elif (($rule[0].outboundTag // null) == ("pm-"+$n+"-blocked"))
             and ([$c.outbounds[] | select(.tag==("pm-"+$n+"-blocked") and .protocol=="blackhole")]|length)==1
             and ($m|length)==0
-       then {name:$n,mode:"blocked",probe:"none",num:0}
+       then {name:$n,mode:"blocked",probe:"none",num:0,filter:($s.filter // "site")}
        else error("invalid site rule") end] as $sites
-  | [($sites[] | [.name,.mode,.probe,(.num|tostring)] | @tsv)] | join("\n")' "$cfg" 2>/dev/null) || fail
+  | [($sites[] | [.name,.mode,.probe,(.num|tostring),.filter] | @tsv)] | join("\n")' "$cfg" 2>/dev/null) || fail
 
 probe() {
     rc=0
@@ -110,13 +122,15 @@ if [ "$rc" -ne 0 ] || { [ "$code" != 200 ] && [ "$code" != 204 ]; }; then
 fi
 openai=unknown claude=unknown extra= pools= details= unv=
 tab=$(printf '\t')
-while IFS="$tab" read -r name mode pkind count; do
+while IFS="$tab" read -r name mode pkind count pfilter; do
     [ -n "$name" ] || continue
     status=
     case $mode in
         blocked)
             # No HTTP probe: an empty fail-closed pool answers nothing itself,
-            # and any 200 through auto belongs to another route.
+            # and any 200 through auto belongs to another route. This is the
+            # only degraded state the plan can prove (blackhole outbound, no
+            # member, site rule present), so it may commit as-degraded.
             status=empty
             [ "$result" -ne 0 ] || result=2
             ;;
@@ -125,8 +139,9 @@ while IFS="$tab" read -r name mode pkind count; do
             probe "$url"
             if [ "$rc" -eq 0 ] && "$JQ" -e --arg n "$name" --arg c "$code" \
                 '.pools[] | select(.name==$n) | any(.site.codes[];tostring==$c)' "$rules" >/dev/null 2>&1; then
+                # The pool has no site rule, so its traffic really is carried
+                # by auto; a proven auto probe proves that path. Not degraded.
                 status=fallback
-                [ "$result" -ne 0 ] || result=2
             else
                 status=unreachable
                 result=1
@@ -135,13 +150,22 @@ while IFS="$tab" read -r name mode pkind count; do
         populated)
             url=$(site_url "$name") || fail
             if [ "$pkind" != path ] || ! host_covered "$name" "$url"; then
-                # No pool-owned probe path (or the URL host is outside the
-                # pool domains): this pool is not evidenced by the auto probe.
-                # Never healthy, so the whole check is degraded (2); an
-                # already-seen real failure (1) keeps its more severe meaning.
-                status=unverified
-                unv="$unv $name"
-                [ "$result" -ne 0 ] || result=2
+                if [ "$pfilter" = none ]; then
+                    # filter:none pools have no site gate: membership is the
+                    # ranking itself and no pool-owned probe path exists by
+                    # design. Report it, but never treat that as a fault.
+                    status=unfiltered
+                else
+                    # No pool-owned probe path (or the URL host is outside the
+                    # pool domains): this pool is not evidenced by the auto probe.
+                    # Never healthy, so the whole check is degraded (2); an
+                    # already-seen real failure (1) keeps its more severe meaning.
+                    status=unverified
+                    unv="$unv $name"
+                    # A populated pool without its own evidence is a failure, not a
+                    # degraded commit: only an empty fail-closed pool may degrade.
+                    result=1
+                fi
             else
                 probe "$url"
                 if [ "$rc" -eq 0 ] && "$JQ" -e --arg n "$name" --arg c "$code" \

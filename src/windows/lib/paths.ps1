@@ -9,7 +9,7 @@
 # against its schema type/pattern/range, and only then are paths derived.
 #
 # install_root is the one value that has no file default: it is derived from
-# [Environment]::GetFolderPath('CommonApplicationData') plus '\proxy-package', so
+# [Environment]::GetFolderPath('CommonApplicationData') plus '\proxy-manager', so
 # any drive letter or prefix works without editing code.
 #
 # The JSON files are read and interpreted, never dot-sourced. Unknown keys, wrong
@@ -198,7 +198,9 @@ function Get-Package {
 
     $schema = Read-ConfigFile -Path $schemaPath
     if ($null -eq $schema) { throw 'package-config: empty schema file' }
-    $index = [ordered]@{}
+    # Plain hashtable: an OrderedDictionary passed to a [hashtable] parameter is
+    # copied (writes are lost) and has no ContainsKey, so the lookups below throw.
+    $index = @{}
     Get-SchemaIndex -Schema $schema -Node $schema -Prefix '' -Index $index
     if ($index.Count -eq 0) { throw 'package-config: schema declares no keys' }
 
@@ -217,7 +219,7 @@ function Get-Package {
             Expand-ConfigNode -Node $property.Value -Prefix $property.Name -Target $defaults
         }
     }
-    $defaults['install_root'] = Join-Path $common 'proxy-package'
+    $defaults['install_root'] = Join-Path $common 'proxy-manager'
 
     $given = @{}
     $document = Read-ConfigFile -Path $configFile
@@ -277,12 +279,6 @@ function Get-Package {
     if ([string]$values['services.supervisor.name'] -eq [string]$values['services.xray.name']) {
         throw 'package-config: supervisor and xray service names must differ'
     }
-    if ([int]$values['sample.port_window_end'] -le [int]$values['sample.port_window_start']) {
-        throw 'package-config: sample.port_window_end must exceed sample.port_window_start'
-    }
-    if ([int]$values['apply.sample_timeout_max_ms'] -lt [int]$values['apply.sample_timeout_base_ms']) {
-        throw 'package-config: apply.sample_timeout_max_ms must not be below the base timeout'
-    }
     if ($RequireDevice -and [string]$values['device.id'] -eq '') { throw 'package-config: device.id is required' }
 
     $installRoot = [string]$values['install_root']
@@ -320,17 +316,17 @@ function Get-Package {
         Applied           = Join-Path $state 'applied.json'
         Pending           = Join-Path $state 'pending.json'
         LastGood          = Join-Path $state 'last-good.json'
+        Active            = Join-Path $state 'active'
+        BaseConfig        = Join-Path $state 'base-config.json'
+        ParamsFile        = Join-Path $state 'params'
+        InstallIdFile     = Join-Path $state 'install-id'
+        ServiceStat       = Join-Path $state 'service-stat.json'
         DeviceFile        = Join-Path $state 'device-id'
         InstalledManifest = Join-Path $state 'installed.manifest.json'
         UpgradeJournal    = Join-Path $state 'upgrade.json'
         UpgradeBackups    = Join-Path $state 'upgrade-backup'
         InstallLock       = Join-Path $state 'install.lock'
         ApplyLock         = Join-Path $state ([string]$values['inbox.apply_lock_file'])
-        InboxLock         = Join-Path $state ([string]$values['inbox.lock_file'])
-        WorkLock          = Join-Path $state ([string]$values['inbox.work_lock_file'])
-        Ready             = Join-Path $inbox ([string]$values['inbox.ready_marker'])
-        Attempted         = Join-Path $inbox ([string]$values['inbox.attempted_marker'])
-        InputNames        = [string[]]$values['inbox.files']
         MaxEntries        = [int]$values['inbox.max_entries']
         MaxBytes          = [int]$values['inbox.max_bytes']
         Device            = [string]$values['device.id']
@@ -342,6 +338,7 @@ function Get-Package {
         ServiceLogSizeKb  = [int]$values['services.log_size_kb']
         ServiceLogKeep    = [int]$values['services.log_keep']
         ServiceStopTimeout = [string]$values['services.stop_timeout']
+        ServiceStartTimeoutSeconds = [int]$values['services.start_timeout_seconds']
         RecoveryActions   = [string]$values['services.recovery_actions']
         RecoveryReset     = [int]$values['services.recovery_reset_seconds']
         SupervisorDescription = [string]$values['services.supervisor.description']
@@ -356,42 +353,24 @@ function Get-Package {
         JqSchema          = Join-Path (Join-Path ([string]$values['paths.lib']) 'jq') 'schema'
         Template          = Join-Path ([string]$values['paths.platform']) 'service.xml.tmpl'
         SupervisorScript  = Join-Path ([string]$values['paths.lib']) 'supervisor.ps1'
-        ApplyScript       = Join-Path ([string]$values['paths.lib']) 'apply.ps1'
-        SampleScript      = Join-Path ([string]$values['paths.lib']) 'sample.ps1'
+        ApplyScript       = Join-Path $PackageRoot 'apply.ps1'
         HealthScript      = Join-Path ([string]$values['paths.lib']) 'health.ps1'
-        ReloadScript      = Join-Path ([string]$values['paths.platform']) 'reload.ps1'
         Supervisor        = @{
             PollSeconds           = [int]$values['supervisor.poll_seconds']
             HealthIntervalSeconds = [int]$values['supervisor.health_interval_seconds']
             HealthTimeoutSeconds  = [int]$values['supervisor.health_timeout_seconds']
-            ReloadTimeoutSeconds  = [int]$values['supervisor.reload_timeout_seconds']
         }
         Apply             = @{
             JqTimeoutMs          = [int]$values['apply.jq_timeout_ms']
-            SettleSeconds        = [int]$values['apply.settle_seconds']
             HealthTimeoutSeconds = [int]$values['apply.health_timeout_seconds']
             HealthTimeoutMs      = [int]$values['apply.health_timeout_ms']
-            ReloadTimeoutMs      = [int]$values['apply.reload_timeout_ms']
             XrayTestTimeoutMs    = [int]$values['apply.xray_test_timeout_ms']
-            SampleBaseMs         = [int]$values['apply.sample_timeout_base_ms']
-            SamplePerNodeMs      = [int]$values['apply.sample_timeout_per_node_ms']
-            SampleMaxMs          = [int]$values['apply.sample_timeout_max_ms']
         }
         Health            = @{
             ProbeTimeoutSeconds = [int]$values['health.probe_timeout_seconds']
             ProbeMaxSeconds     = [int]$values['health.probe_max_seconds']
             RetryDelaySeconds   = [int]$values['health.retry_delay_seconds']
             LatencyCodes        = [string[]]$values['health.latency_codes']
-        }
-        Sample            = @{
-            PortWindowStart = [int]$values['sample.port_window_start']
-            PortWindowEnd   = [int]$values['sample.port_window_end']
-            LatencyAttempts = [int]$values['sample.latency_attempts']
-            LatencyTimeout  = [int]$values['sample.latency_timeout_seconds']
-            DownloadTimeout = [int]$values['sample.download_timeout_seconds']
-            SiteTimeout     = [int]$values['sample.site_timeout_seconds']
-            ReadyAttempts   = [int]$values['sample.ready_attempts']
-            ReadyIntervalMs = [int]$values['sample.ready_interval_ms']
         }
         LogLevel          = [string]$values['log.level']
         Acl               = @{
@@ -426,21 +405,6 @@ function Read-JsonFile {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('reparse-json: ' + $Path) }
     $text = [IO.File]::ReadAllText($item.FullName, [Text.Encoding]::UTF8)
     try { return ($text | ConvertFrom-Json) } catch { throw ('invalid-json: ' + $Path) }
-}
-
-# Writes TEXT to PATH through a same-directory temporary file, so a reader sees
-# either the previous bytes or the complete new bytes.
-function Write-AtomicFile {
-    param([Parameter(Mandatory = $true)][string]$Path, [string]$Text)
-    $utf8 = New-Object Text.UTF8Encoding($false)
-    $temporary = Join-Path (Split-Path $Path -Parent) ('.write.' + [guid]::NewGuid().ToString('N'))
-    try {
-        [IO.File]::WriteAllText($temporary, $Text, $utf8)
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [System.Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($temporary, $Path) }
-    } finally {
-        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
-    }
 }
 
 # Serialize the Windows argv form explicitly (Windows PowerShell 5.1 loses empty
@@ -551,7 +515,7 @@ function Assert-Bundle {
     $listed['MANIFEST.json'] = $true
     $listed['config/package.config.json'] = $true
     $files = @(Get-ChildItem -LiteralPath $Root -File -Force)
-    foreach ($directory in @('lib', 'platform', 'config', 'docs')) {
+    foreach ($directory in @('lib', 'platform', 'config', 'docs', 'tests')) {
         $candidate = Join-Path $Root $directory
         if (Test-Path -LiteralPath $candidate -PathType Container) {
             $files += @(Get-ChildItem -LiteralPath $candidate -Recurse -File -Force)

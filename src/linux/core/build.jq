@@ -95,6 +95,58 @@ def owner_port_conflict($port):
   elif (.port|type) == "string" then any(.port | split(",")[];
     split("-") | map(tonumber?) | length > 0 and .[0] <= $port and .[-1] >= $port)
   else false end;
+# A base generation can hold owner rules that name the conventional direct or
+# block outbound while its outbounds array lacks them. Xray refuses such a rule
+# at load time ("non existing outTag"), so the referenced conventional outbound
+# is added exactly once. Nothing else is synthesized, and a tag that is already
+# present is left untouched.
+def repair_conventional_outbounds:
+  ([.routing.rules[]? | objects | .outboundTag? // empty] | unique) as $refs
+  | (if (($refs | index("direct")) != null)
+        and ([.outbounds[] | select(.tag == "direct")] | length) == 0
+     then .outbounds += [{tag:"direct",protocol:"freedom",settings:{}}] else . end)
+  | (if (($refs | index("block")) != null)
+        and ([.outbounds[] | select(.tag == "block")] | length) == 0
+     then .outbounds += [{tag:"block",protocol:"blackhole",settings:{}}] else . end);
+# Optional second hop (relay). The device entry carries the *resolved* parameters
+# for the pools it selected; the controller has already replaced the profile
+# reference, so there is no lookup here and no profile name reaches a device.
+# An absent entry - or one with enabled false - means "off" and changes nothing.
+def relay_params($d; $name):
+  ($d.pool_relays // {})[$name] as $entry
+  | if ($entry | type) != "object" or ($entry.enabled // false) != true then null
+    elif ($entry.relay | type) != "object" then error("relay parameters missing for pool " + $name)
+    elif ([$entry.relay.host, $entry.relay.method, $entry.relay.password]
+          | any(.[]; (type != "string") or (length == 0)))
+      then error("relay parameters invalid for pool " + $name)
+    elif ($entry.relay.port | type) != "number"
+         or $entry.relay.port < 1 or $entry.relay.port > 65535
+      then error("relay port invalid for pool " + $name)
+    elif $entry.relay.protocol != "shadowsocks"
+         or ($entry.relay.network // "tcp") != "tcp"
+      then error("relay protocol invalid for pool " + $name)
+    else $entry.relay end;
+def landing_tag($pool; $i): "pm-" + $pool + "-" + ($i|tostring);
+def hop_tag($pool; $i): "pm--hop-" + $pool + "-" + ($i|tostring);
+# The first hop is the selected node's own outbound under a reserved tag; the
+# selector prefix of every pool must not match it (hence the doubled dash).
+def relay_hop($node; $pool; $i): $node | .tag = hop_tag($pool; $i);
+# The landing outbound dials through its hop: the hop reaches the relay's
+# address and never holds the landing key.
+def relay_landing($relay; $pool; $i):
+  {tag:landing_tag($pool; $i), protocol:$relay.protocol,
+   settings:{servers:[{address:$relay.host, port:$relay.port,
+                       method:$relay.method, password:$relay.password}]},
+   streamSettings:{network:$relay.network, sockopt:{dialerProxy:hop_tag($pool; $i)}}};
+# QUIC/UDP is not carried by the relay leg. A pool with an explicit domain
+# list scopes the block to those domains; the auto pool has none, so its rule
+# uses network:udp alone (a domain:null rule is invalid Xray config). Owner
+# rules are ordered before every managed rule, so an owner UDP rule still wins.
+def relay_udp($p):
+  {type:"field", network:"udp", outboundTag:"block",
+   ruleTag:("pm:relay-udp:" + $p.name)}
+  + (if ($p.domains | type) == "array" and ($p.domains | length) > 0
+     then {domain:$p.domains} else {} end);
 
 one($snapshot) as $s | one($measurements) as $m | one($rules) as $r | one(one($devices).devices) as $d
 | (if $ARGS.named.owned == null then {} else one($ARGS.named.owned) end) as $prev
@@ -112,22 +164,44 @@ one($snapshot) as $s | one($measurements) as $m | one($rules) as $r | one(one($d
 | if ($rank|length) == 0 then error("no eligible measured proxy nodes") else . end
 | ($r.default_pool.take | cap) as $auto_take
 | {name:"auto",mode:"populated",out:copies($rank[:$auto_take];$sources;"auto")} as $auto
-| [$r.pools[] | select(enabled) | . as $p | ($p.take|cap) as $take
-   | [$rank[] | . as $row | select(.sites[$p.name] == true)
+| [$r.pools[] | select(enabled) | . as $p
+   | ($p.filter // "site") as $filter
+   | if ($filter | IN("site", "none") | not) then error("invalid pool filter") else . end
+   | ($p.take|cap) as $take
+   # filter:none skips the site probe and every country/source filter: the pool
+   # takes the same rows as the auto pool, so "none + relay" is exactly "auto
+   # members over the relay chain".
+   | (if $filter == "none" then $rank[:$take]
+      else [$rank[] | . as $row | select(.sites[$p.name] == true)
       | select($p.match.countries == null or ($p.match.countries|index($row.country)) != null)
       | select($p.match.allow_source_ids == null or ($p.match.allow_source_ids|index($sources[$row.tag].source_id)) != null)
-      | select(($p.match.exclude_tags // []|index($row.tag)) == null)] [:$take] as $rows
-   | if ($rows|length)>0 then {name:$p.name, domains:$p.domains,mode:"populated",out:copies($rows;$sources;$p.name)}
+      | select(($p.match.exclude_tags // []|index($row.tag)) == null)] [:$take] end) as $rows
+   | if ($rows|length)>0 then {name:$p.name, domains:$p.domains,mode:"populated",
+       probe:($filter != "none"), out:copies($rows;$sources;$p.name)}
      elif $p.empty_policy == "block" then {name:$p.name,domains:$p.domains,mode:"blocked",
        out:[{tag:("pm-"+$p.name+"-blocked"),protocol:"blackhole",settings:{}}]}
      elif $p.empty_policy == "fallback" then empty else error("invalid empty policy") end] as $sites
 | ([$auto]+$sites) as $pools
+| (reduce $pools[] as $p ({pools:[],hops:[],udp:[]};
+    relay_params($d; $p.name) as $relay
+    | if $relay == null or $p.mode != "populated" then .pools += [$p]
+      else
+        [$p.out | to_entries[] | .key as $i
+         | relay_hop(.value; $p.name; $i)] as $hops
+        | .hops += $hops
+        | .pools += [$p | .out = [$p.out | to_entries[] | .key as $i
+                                   | relay_landing($relay; $p.name; $i)]]
+        # QUIC/UDP is not carried by the relay leg: without an explicit block the
+        # application would reach the target directly and leak the first hop.
+        | .udp += [relay_udp($p)]
+      end)) as $relay_layer
+| $relay_layer.pools as $pools
 | ({type:"field",inboundTag:["pm-health-socks"],balancerTag:"auto",ruleTag:"pm:health"}) as $health
-| ([$pools[].out[]]) as $outs
+| ([$relay_layer.hops[]] + [$pools[].out[]]) as $outs
 | ([$pools[] | select(.mode == "populated") |
     {tag:(if .name == "auto" then "auto" else .name end),selector:[.out[].tag],fallbackTag:.out[0].tag,strategy:{type:"leastPing"}}]) as $balancers
-| ([$sites[] | select(.mode == "populated") | probe_rule(.)] + [$health]) as $before
-| ([$sites[] | site_rule(.)]
+| ([$sites[] | select(.mode == "populated" and .probe) | probe_rule(.)] + [$health]) as $before
+| (($relay_layer.udp) + [$sites[] | site_rule(.)]
     + (if ($r.default_pool.domains // [] | length) > 0 then
         [{type:"field",domain:$r.default_pool.domains,balancerTag:"auto",ruleTag:"pm:site:auto"}] else [] end)
     + [{type:"field",network:"tcp,udp",balancerTag:"auto",ruleTag:"pm:default"}]) as $after
@@ -160,4 +234,5 @@ one($snapshot) as $s | one($measurements) as $m | one($rules) as $r | one(one($d
 | .outbounds += $outs
 | .routing.rules = ($before + .routing.rules + $after)
 | .routing.balancers += $balancers
+| repair_conventional_outbounds
 | if $ARGS.named.emit == "bundle" then {config:.,managed:$managed} else . end

@@ -1,0 +1,11 @@
+# Rendered by proxy-package bin/install.sh --adopt-service into
+# @XRAY_ADOPT_DROPIN@. It takes over an existing Xray unit without replacing
+# the operator's file: the empty ExecStart= clears the unit's own ExecStart and
+# the replacement runs the generation config named by the EnvironmentFile.
+[Service]
+User=root
+EnvironmentFile=-@XRAY_TARGET_ENV@
+ExecStart=
+ExecStart=@XRAY_BIN@ run -config ${PM_XRAY_CONFIG}
+Restart=on-failure
+RestartSec=3s

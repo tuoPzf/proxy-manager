@@ -6,25 +6,39 @@ umask 077
 LC_ALL=C; export LC_ALL
 
 usage() {
-    printf '%s\n' 'Usage: sample.sh --inbox DIR --device ID --out DIR --work DIR [--state DIR] [--run-id ID]' >&2
+    printf '%s\n' 'Usage: sample.sh --inbox DIR --out DIR --work DIR [--device ID] [--health-port N] [--state DIR] [--run-id ID] [--shard I/K]' >&2
     exit 2
 }
 fail() { printf 'sample: %s\n' "$1" >&2; exit 1; }
-inbox= device= out= work= state= run_id=
+inbox= device= out= work= state= run_id= health_port= shard=
 while [ "$#" -ne 0 ]; do
     [ "$#" -ge 2 ] && [ -n "$2" ] || usage
     case $1 in
         --inbox) [ -z "$inbox" ] || usage; inbox=$2 ;;
         --device) [ -z "$device" ] || usage; device=$2 ;;
+        --health-port) [ -z "$health_port" ] || usage; health_port=$2 ;;
         --out) [ -z "$out" ] || usage; out=$2 ;;
         --work) [ -z "$work" ] || usage; work=$2 ;;
         --state) [ -z "$state" ] || usage; state=$2 ;;
         --run-id) [ -z "$run_id" ] || usage; run_id=$2 ;;
+        --shard) [ -z "$shard" ] || usage; shard=$2 ;;
         *) usage ;;
     esac
     shift 2
 done
-[ -n "$inbox" ] && [ -n "$device" ] && [ -n "$out" ] && [ -n "$work" ] || usage
+[ -n "$inbox" ] && [ -n "$out" ] && [ -n "$work" ] || usage
+# --shard I/K visits only the snapshot indices I, I+K, I+2K, ... The row key
+# stays the original global index and the port slot is local to this shard, so
+# K shards over disjoint windows recombine into exactly one run's rows.
+shard_i=0 shard_k=1
+if [ -n "$shard" ]; then
+    case $shard in */*) ;; *) usage ;; esac
+    shard_i=${shard%%/*}
+    shard_k=${shard#*/}
+    case $shard_i in ''|*[!0-9]*) usage ;; esac
+    case $shard_k in ''|*[!0-9]*) usage ;; esac
+    [ "$shard_k" -ge 1 ] && [ "$shard_i" -lt "$shard_k" ] || usage
+fi
 abspath() { case $1 in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
 inbox=$(abspath "$inbox"); out=$(abspath "$out"); work=$(abspath "$work")
 JQ=${JQ:-jq} XRAY=${XRAY:-xray} CURL=${CURL:-curl} SS=${SS:-ss}
@@ -36,7 +50,7 @@ core=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd) || fail core-directory
 validator=$core/validate.sh
 [ -r "$validator" ] || fail missing-input-validator
 
-pid= ticks= w= stage= cancelled=0
+pid= ticks= w= stage= cancelled=0 probe_addr=
 proc_stat() {
     # Strip the parenthesized comm field, which can contain spaces and parentheses.
     awk '{ sub(/^.*\) /, ""); if (NF >= 20) print $1, $20 }' "/proc/$1/stat" 2>/dev/null
@@ -115,29 +129,39 @@ mkdir -- "$probe_dir" 2>/dev/null || fail probe-run-exists
 w=$probe_dir
 stage=$(mktemp -d "$out/.sample.XXXXXXXX") || fail create-output-stage
 [ ! -d "$out/measurements.json" ] || fail output-is-directory
-for kind in snapshot rules devices; do
+for kind in snapshot rules; do
     [ -f "$inbox/$kind.json" ] || fail missing-input
 done
-# Freeze probe inputs before validating their bytes. Keep refs relative to inbox.
 cp -- "$inbox/snapshot.json" "$inbox/rules.json" "$w/" || fail copy-input
 for kind in snapshot rules; do
     sh "$validator" "$kind" "$w/$kind.json" >/dev/null 2>&1 || fail "invalid-$kind"
 done
-sh "$validator" devices "$inbox/devices.json" >/dev/null 2>&1 || fail invalid-devices
-"$JQ" -es --arg id "$device" '
-    select(length==1 and .[0].schema_version==1) | [.[0].devices[]|select(.id==$id)]
-    | select(length==1) | .[0] | select(.enabled != false)
-' "$inbox/devices.json" > "$w/device.json" 2>/dev/null || fail device-not-enabled-or-unknown
-"$JQ" -c '.dns // {}' "$w/device.json" > "$w/dns.json" 2>/dev/null || fail invalid-dns
-if ref=$("$JQ" -er '.ref // empty' "$w/dns.json" 2>/dev/null); then
-    case $ref in ''|*[!A-Za-z0-9._-]*|*..*) fail invalid-dns-ref ;; esac
-    case $ref in [A-Za-z0-9]*.json) ;; *) fail invalid-dns-ref ;; esac
-    [ -f "$inbox/$ref" ] && [ ! -L "$inbox/$ref" ] || fail missing-dns-ref
-    "$JQ" -ces 'select(length==1)|.[0]|objects|select((has("ref")|not) and
-        all(keys[]; .=="hosts" or .=="servers") and
-        ((.hosts//{})|type=="object") and ((.servers//[])|type=="array"))' \
-        "$inbox/$ref" > "$w/dns.json" 2>/dev/null || fail invalid-dns-ref
+if [ -n "$device" ]; then
+    [ -f "$inbox/devices.json" ] || fail missing-input
+    sh "$validator" devices "$inbox/devices.json" >/dev/null 2>&1 || fail invalid-devices
+    "$JQ" -es --arg id "$device" '
+        select(length==1 and .[0].schema_version==1) | [.[0].devices[]|select(.id==$id)]
+        | select(length==1) | .[0] | select(.enabled != false)
+    ' "$inbox/devices.json" > "$w/device.json" 2>/dev/null || fail device-not-enabled-or-unknown
+    "$JQ" -c '.dns // {}' "$w/device.json" > "$w/dns.json" 2>/dev/null || fail invalid-dns
+    if ref=$("$JQ" -er '.ref // empty' "$w/dns.json" 2>/dev/null); then
+        case $ref in ''|*[!A-Za-z0-9._-]*|*..*) fail invalid-dns-ref ;; esac
+        case $ref in [A-Za-z0-9]*.json) ;; *) fail invalid-dns-ref ;; esac
+        [ -f "$inbox/$ref" ] && [ ! -L "$inbox/$ref" ] || fail missing-dns-ref
+        "$JQ" -ces 'select(length==1)|.[0]|objects|select((has("ref")|not) and
+            all(keys[]; .=="hosts" or .=="servers") and
+            ((.hosts//{})|type=="object") and ((.servers//[])|type=="array"))' \
+            "$inbox/$ref" > "$w/dns.json" 2>/dev/null || fail invalid-dns-ref
+    fi
+    [ -n "$health_port" ] || health_port=$("$JQ" -r .health_port "$w/device.json")
+else
+    # Controller-local sampling: no device entry is required. The probe runs
+    # from the packaged vendor Xray (XRAY in the environment) against a private
+    # work directory, with no device DNS override.
+    printf '{}\n' > "$w/dns.json" || fail invalid-dns
+    [ -n "$health_port" ] || health_port=0
 fi
+case $health_port in ''|*[!0-9]*) fail invalid-health-port ;; esac
 
 # Shell receives only validated token-like URLs/numbers; curl never follows redirects.
 "$JQ" -e '
@@ -159,7 +183,12 @@ trace_url=$("$JQ" -r .probe.country_url "$w/rules.json")
 "$JQ" -ce '[.nodes[].tag] | select(length==(unique|length))' "$w/snapshot.json" \
     > "$w/tags.json" 2>/dev/null || fail duplicate-node-tag
 count=$("$JQ" length "$w/tags.json")
-health_port=$("$JQ" -r .health_port "$w/device.json")
+# Nodes this run owns: the whole snapshot for K=1, one residue class otherwise.
+local_count=$count
+if [ "$shard_k" -gt 1 ]; then
+    local_count=$(( (count - shard_i + shard_k - 1) / shard_k ))
+    [ "$local_count" -ge 0 ] || local_count=0
+fi
 
 select_window() {
     "$SS" -ltn > "$w/listeners" 2>/dev/null || return 1
@@ -169,7 +198,7 @@ select_window() {
     fi
     # Each index gets a unique port in a contiguous high-port window. Skip
     # existing TCP listeners (including wildcard binds) and OS reservations.
-    awk -v count="$count" -v hp="$health_port" -v reserved="$reserved" -v seed="$$" '
+    awk -v count="$local_count" -v hp="$health_port" -v reserved="$reserved" -v seed="$$" '
         $1=="LISTEN" { n=split($4,a,":"); busy[a[n]]=1 }
         END {
             busy[hp]=1
@@ -207,9 +236,16 @@ start_probe() {
     [ "${#secret}" -eq 48 ] || return 1
     printf '%s\n' "$secret" > "$w/secret" || return 1
     printf 'proxy-user = "sample:%s"\n' "$secret" > "$w/curl.conf" || return 1
-    "$JQ" -ce --argjson i "$idx" --argjson port "$port" --slurpfile dns "$w/dns.json" \
-        --rawfile secret "$w/secret" '
-        .nodes[$i].outbound as $ob | {log:{loglevel:"none"},
+    "$JQ" -ce --argjson i "$idx" --argjson port "$port" --arg addr "${probe_addr:-}" \
+        --slurpfile dns "$w/dns.json" --rawfile secret "$w/secret" '
+        .nodes[$i].outbound as $o
+        | (if $addr != "" then
+              (if ($o.settings.servers | type) == "array" then ($o | .settings.servers[0].address = $addr)
+               elif ($o.settings.vnext | type) == "array" then ($o | .settings.vnext[0].address = $addr)
+               elif ($o.settings | type) == "object" then ($o | .settings.address = $addr)
+               else $o end)
+           else $o end) as $ob
+        | {log:{loglevel:"none"},
           inbounds:[{listen:"127.0.0.1",port:$port,protocol:"socks",tag:"sample-in",
             settings:{auth:"password",accounts:[{user:"sample",pass:($secret|rtrimstr("\n"))}],udp:false}}],
           outbounds:[$ob]} + (if $dns[0]=={} then {} else {dns:$dns[0]} end)
@@ -244,7 +280,7 @@ request() {
     rc=0
     "$CURL" --disable --config "$w/curl.conf" --globoff --noproxy '' \
         --proxy "socks5h://127.0.0.1:$port" --proto '=https' \
-        --connect-timeout 4 --max-time "$limit" "$@" \
+        --connect-timeout "${PROBE_CONNECT_TIMEOUT:-8}" --max-time "$limit" "$@" \
         -sS -o "$dest" -w '%{http_code} %{time_total} %{speed_download} %{size_download}\n' \
         --url "$url" > "$w/metric" 2>/dev/null || rc=$?
     check_cancel
@@ -267,14 +303,22 @@ measure_node() {
     done
     # As in v2, cut work short when a node cannot qualify for any pool.
     if [ "$lat_ok" -ge 2 ]; then
-        j=0
-        while [ "$j" -lt "$rounds" ]; do
-            request 15 "$down_url$bytes" /dev/null "$bytes" || return 1
+        # Same shape as the latency rounds: one spare attempt, two failures end
+        # the node early. The bar stays "two complete transfers"; only the
+        # number of tries changes, so a single stalled transfer on a slow link
+        # does not disqualify a node that can move the bytes.
+        j=0 down_fail=0
+        while [ "$j" -lt $((rounds+1)) ]; do
+            request 30 "$down_url$bytes" /dev/null "$bytes" || return 1
             if [ "$rc" -eq 0 ] && [ "$code" = 200 ] && [ "$size" = "$bytes" ]; then
                 printf '%s\n' "$speed" >> "$w/down" || return 1
                 down_ok=$((down_ok+1))
+            else
+                down_fail=$((down_fail+1))
             fi
             j=$((j+1))
+            [ "$down_ok" -lt "$rounds" ] || break
+            [ "$down_fail" -lt 2 ] || break
         done
     fi
     if [ "$down_ok" -eq "$rounds" ]; then
@@ -295,7 +339,7 @@ measure_node() {
                 '{key:$name,value:{$code,$ok,$attempts,$successes}}' >> "$w/site-results" || return 1
         done < "$w/sites.tsv"
     fi
-    "$JQ" -nc --argjson i "$idx" --argjson rounds "$rounds" \
+    "$JQ" -nc --argjson i "$idx" --argjson rounds "$rounds" --arg addr "${probe_addr:-}" \
         --rawfile lat "$w/lat" --rawfile down "$w/down" --rawfile trace "$w/trace" \
         --slurpfile default "$w/default-sites.json" --slurpfile sites "$w/site-results" '
         def numbers: split("\n") | map(select(length>0)|tonumber) | sort;
@@ -309,6 +353,7 @@ measure_node() {
             country:(traceval("loc=") | if test("^[A-Z]{2}$") then . else "" end),
             ip:(traceval("ip=") | if test("^([0-9]{1,3}\\.){3}[0-9]{1,3}$|^[0-9A-Fa-f.]*:[0-9A-Fa-f.:]+$") then . else "" end),
             rtt:$r,speed:$b,latency_successes:($l|length),download_successes:($d|length),
+            probe_addr:(if $addr == "" then null else $addr end),
             reliability:((($l|length)+($d|length))/(3+$rounds)),
             eligible:(($l|length)>=2 and ($d|length)==$rounds and $r>0 and $b>0),
             sites:($s|map_values(.ok)),http:($s|map_values(.code)),
@@ -316,36 +361,144 @@ measure_node() {
     ' > "$w/row" 2>/dev/null
 }
 
+# ------------------------------------------------------- probe addresses
+# The snapshot carries node hostnames. Resolve them the way the device's own
+# traffic is routed (platform resolver), because the embedded Xray DNS can pick
+# an A record that this network cannot reach: the same node then answers for
+# other hosts but times out here. Candidates are tried in order, at most three.
+node_addresses() {
+    _na_addr=$("$JQ" -r --argjson i "$1" '
+        .nodes[$i].outbound as $o
+        | ($o.settings.servers[0].address? // $o.settings.vnext[0].address?
+           // $o.settings.address?) // empty
+    ' "$w/snapshot.json" 2>/dev/null) || _na_addr=
+    case $_na_addr in ''|*[!A-Za-z0-9.:_-]*) return 1 ;; esac
+    case $_na_addr in
+        *[A-Za-z]*) ;;
+        *) printf '%s\n' "$_na_addr"; return 0 ;;
+    esac
+    {
+        command -v getent >/dev/null 2>&1 && getent ahostsv4 "$_na_addr" 2>/dev/null | awk '{print $1}'
+        command -v nslookup >/dev/null 2>&1 && nslookup "$_na_addr" 2>/dev/null | awk '/^Address [0-9]+:/{print $3}'
+        command -v ping >/dev/null 2>&1 && ping -c 1 -W 1 -q "$_na_addr" 2>/dev/null |
+            sed -n 's/^PING [^(]*(\([0-9][0-9.]*\)).*/\1/p'
+        # The carrier resolver and public resolvers disagree about which
+        # address serves a node; only one answer may be routable here.
+        for _na_dns in 223.5.5.5 119.29.29.29 8.8.8.8; do
+            command -v nslookup >/dev/null 2>&1 &&
+                nslookup "$_na_addr" "$_na_dns" 2>/dev/null |
+                awk '/^Address [0-9]+:/{print $3}'
+        done
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' |
+        grep -vxE '223\.5\.5\.5|119\.29\.29\.29|8\.8\.8\.8|1\.1\.1\.1' |
+        awk '!seen[$0]++' | head -n 4
+}
+
 : > "$w/rows.ndjson"
 failed=0 base=
-if [ "$count" -gt 0 ]; then
+if [ "$local_count" -gt 0 ]; then
     base=$(select_window) || { failed=1; printf '%s\n' 'sample: port-window-unavailable' >&2; }
 fi
-idx=0
+idx=$shard_i
+slot=0
+budget=${PM_SAMPLE_BUDGET:-0}
+started=$(date +%s 2>/dev/null || echo 0)
 while [ -n "$base" ] && [ "$idx" -lt "$count" ]; do
+    if [ "$budget" -gt 0 ] && [ "$started" -gt 0 ]; then
+        now=$(date +%s 2>/dev/null || echo "$started")
+        if [ $((now - started)) -ge "$budget" ]; then
+            printf 'sample: budget-exhausted\n' >&2
+            break
+        fi
+    fi
     check_cancel
-    port=$((base+idx))
-    measured=0
-    if start_probe && measure_node; then measured=1; else
-        failed=1
+    port=$((base+slot))
+    measured=0 stop_bad=0 row_saved=0 elig=false
+    cands=$(node_addresses "$idx" 2>/dev/null) || cands=
+    if [ -z "$cands" ]; then
+        cands=$("$JQ" -r --argjson i "$idx" '
+            .nodes[$i].outbound as $o
+            | ($o.settings.servers[0].address? // $o.settings.vnext[0].address?
+               // $o.settings.address?) // empty
+        ' "$w/snapshot.json" 2>/dev/null) || cands=
+    fi
+    # "-" is the original address: last resort after every resolved candidate.
+    cands="$cands -"
+    for cand in $cands; do
+        # The budget is enforced per attempt, not only per node: one dead node
+        # with several resolved addresses would otherwise overrun the window.
+        if [ "$budget" -gt 0 ] && [ "$started" -gt 0 ]; then
+            now=$(date +%s 2>/dev/null || echo "$started")
+            if [ $((now - started)) -ge "$budget" ]; then
+                printf 'sample: budget-exhausted\n' >&2
+                stop_bad=2
+                break
+            fi
+        fi
+        case $cand in
+            -) probe_addr= ;;
+            *) probe_addr=$cand ;;
+        esac
+        elig=false
+        if start_probe; then
+            if measure_node; then
+                measured=1
+                if [ "$row_saved" -eq 0 ]; then
+                    cp -- "$w/row" "$w/row.best" || fail record-write
+                    row_saved=1
+                fi
+                elig=$("$JQ" -r '.value.eligible' "$w/row" 2>/dev/null) || elig=false
+                [ "$elig" != true ] || cp -- "$w/row" "$w/row.best" || fail record-write
+            fi
+            stop_probe || { failed=1; stop_bad=1; }
+        else
+            printf 'sample: probe-start-failed index=%s\n' "$idx" >&2
+            stop_probe || { failed=1; stop_bad=1; }
+        fi
+        [ "$stop_bad" -eq 0 ] || break
+        # One address is enough only when the node is actually eligible; a
+        # half-working address leaves the other resolved addresses untried.
+        # Spelled out as an if so the sense cannot be flipped by a stray "||":
+        # only an eligible measurement ends the candidate loop, an ineligible
+        # one keeps trying the remaining addresses.
+        if [ "$elig" = true ]; then break; fi
+        check_cancel
+    done
+    probe_addr=
+    [ "$stop_bad" -eq 0 ] || break
+    if [ "$measured" -eq 0 ]; then
         printf 'sample: probe-failed index=%s\n' "$idx" >&2
     fi
-    if ! stop_probe; then failed=1; break; fi
-    if [ "$measured" -eq 1 ]; then cat "$w/row" >> "$w/rows.ndjson" || fail record-write; fi
-    idx=$((idx+1))
+    if [ "$row_saved" -eq 1 ]; then
+        cat -- "$w/row.best" >> "$w/rows.ndjson" || fail record-write
+    fi
+    slot=$((slot+1))
+    idx=$((idx+shard_k))
 done
 check_cancel
+# A node this network cannot measure is an ineligible row, not a run failure:
+# the same snapshot is published to devices on different networks, and a free
+# subscription's nodes come and go. Only a broken probe lifecycle is fatal.
+unmeasured=$((local_count - $(awk 'END {print NR}' "$w/rows.ndjson" 2>/dev/null || echo 0)))
+[ "$unmeasured" -le 0 ] || printf 'sample: unmeasured=%s\n' "$unmeasured" >&2
 
-# Fill every unvisited/unmeasured index (in original snapshot order).
+# Fill every unvisited/unmeasured index (in original snapshot order). A shard
+# publishes only its own residue class; the caller merges by snapshot order.
 "$JQ" -n --slurpfile tags "$w/tags.json" --slurpfile rows "$w/rows.ndjson" \
-    --slurpfile defaults "$w/default-sites.json" '
+    --slurpfile defaults "$w/default-sites.json" \
+    --argjson shard_i "$shard_i" --argjson shard_k "$shard_k" '
     ($rows|from_entries) as $by_index | $defaults[0] as $s |
     {country:"",ip:"",rtt:null,speed:null,latency_successes:0,download_successes:0,
      reliability:0,eligible:false,sites:($s|map_values(.ok)),http:($s|map_values(.code)),
      site_attempts:($s|map_values(.attempts)),site_successes:($s|map_values(.successes))} as $unmeasured |
-    $tags[0] | to_entries | map({tag:.value} + ($by_index[(.key|tostring)] // $unmeasured))
+    $tags[0] | to_entries | map(select((.key % $shard_k) == $shard_i))
+    | map({tag:.value} + ($by_index[(.key|tostring)] // $unmeasured))
 ' > "$stage/measurements.json" 2>/dev/null || fail output-build
 check_cancel
 mv -f -- "$stage/measurements.json" "$out/measurements.json" || fail output-publish
 [ "$failed" -eq 0 ] || fail incomplete-probe-run
-"$JQ" -e 'any(.[]; .eligible)' "$out/measurements.json" >/dev/null 2>&1 || fail no-eligible-measurements
+# One shard may legitimately hold no eligible node; only a single run (K=1)
+# claims the whole snapshot, and the caller checks the merged result.
+if [ "$shard_k" -eq 1 ]; then
+    "$JQ" -e 'any(.[]; .eligible)' "$out/measurements.json" >/dev/null 2>&1 || fail no-eligible-measurements
+fi

@@ -10,15 +10,18 @@
 
 # Root of the phone service tree and of the installed package. PREFIX, STATE_DIR,
 # INBOX_DIR and LOG_DIR must live below PHONE_ROOT.
-PHONE_ROOT=/data/adb/phone-services
-PREFIX=/data/adb/phone-services/package
-STATE_DIR=/data/adb/phone-services/package/state
-INBOX_DIR=/data/adb/phone-services/package/inbox
-LOG_DIR=/data/adb/phone-services/package/logs
+PHONE_ROOT=/data/adb
+PREFIX=/data/adb/proxy-manager
+STATE_DIR=/data/adb/proxy-manager/state
+INBOX_DIR=/data/adb/proxy-manager/inbox
+LOG_DIR=/data/adb/proxy-manager/logs
 
 # Executables. Absolute paths only; nothing is resolved through PATH.
-XRAY_BIN=/data/adb/phone-services/proxy/xray
-JQ_BIN=/data/adb/phone-services/bin/jq
+# Xray's asset directory (geoip.dat/geosite.dat, exported as XRAY_LOCATION_ASSET)
+# is derived as the directory that holds XRAY_BIN - it is not a separate key -
+# so with the value below it is /data/adb/proxy-manager/bin.
+XRAY_BIN=/data/adb/proxy-manager/bin/xray
+JQ_BIN=/data/adb/proxy-manager/bin/jq
 BUSYBOX_BIN=/data/adb/magisk/busybox
 SYSTEM_BIN=/system/bin
 
@@ -27,15 +30,16 @@ SYSTEM_BIN=/system/bin
 SERVICE_D_DIR=/data/adb/service.d
 HOOK_NAME=proxy-package
 
-# Phone sshd. The tree is owned by the phone's own install; this package only
-# starts the configured binary and never rewrites its configuration.
-# SSHD_PORT is optional and is the only key that may be left empty. A declared
-# port wins over the Port line of SSHD_CONFIG; an empty value (or an absent key)
-# means "read that file". When neither yields a port the guard reports
-# sshd=port-unknown and starts nothing -- the port is never guessed.
-SSHD_BIN=/data/adb/phone-services/ssh/bin/sshd
-SSHD_CONFIG=/data/adb/phone-services/ssh/sshd_config
-SSHD_LIB=/data/adb/phone-services/ssh/lib
+# Retained sshd metadata. These keys are kept so an existing configuration
+# keeps parsing, but the v1.1 package does not install, start, stop, signal or
+# supervise sshd: the values are validated only and nothing is acted on. The
+# paths below are neutral placeholders on purpose: point them at whatever the
+# target device actually uses, or leave them naming a path that does not exist.
+# SSHD_PORT is optional and is the only key that may be left empty; its value is
+# validated but no port is watched.
+SSHD_BIN=/data/adb/ssh/bin/sshd
+SSHD_CONFIG=/data/adb/ssh/sshd_config
+SSHD_LIB=/data/adb/ssh/lib
 SSHD_PORT=
 
 # Loopback listeners of the package Xray instance. They must be distinct.
@@ -56,10 +60,28 @@ FW_ALIAS_SOCKS_PORT=10808
 FW_ALIAS_HTTP_PORT=10809
 FW_ALIAS_HEALTH_PORT=10810
 
+# Takeover gate. bin/install.sh records platform/android/firewall-baseline.sh
+# state into the state directory before anything touches the kernel, and
+# platform_restart refuses to build the plane until the live rules still match
+# that baseline. The gate has no opt-out: this key is still parsed (an old
+# configuration stays valid) but it no longer relaxes anything, because taking
+# over an unverified rule set is exactly what the gate exists to prevent.
+FW_BASELINE_REQUIRED=yes
+
 # Owner uids and destination prefixes that always bypass capture. Space
 # separated. Uids may be a single id or a lo-hi range; destinations are IPv4 or
 # IPv6 addresses with an optional prefix length.
-EXEMPT_UIDS=0-9999 10335 10109
+#
+# EXEMPT_UIDS ships with the system uid range only. Application uids are assigned
+# per device: a uid copied from one phone exempts a different app on the next
+# one, so they are never part of this default. Add the uids of the apps the
+# target device must keep out of capture, read from that device, e.g.
+#   adb shell pm list packages -U            (prints package:... uid:NNNNN)
+# or on the phone itself:
+#   pm list packages -U | grep com.example.app
+# An operator can also add a uid at run time with
+#   platform/android/firewall.sh exempt UID    (merged on the next apply/ensure)
+EXEMPT_UIDS=0-9999
 EXEMPT_DESTS=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8 203.0.113.10/32
 
 # Guard cadence and probe limits, in seconds.
@@ -67,13 +89,33 @@ GUARD_TICK=30
 HEALTH_TIMEOUT=60
 APPLY_SETTLE_SECONDS=10
 
-# Minimum interval between two sshd spawn attempts.
+# Retained configuration key (no sshd supervision in v1.1).
 SSHD_RETRY_SECONDS=60
 
-# Quiet window after which a claimed inbox attempt without a receipt is retired
-# as an orphan.
+# Retained configuration key; the v1.1 engine settles attempts through
+# receipts/barriers, not a timed orphan window.
 ATTEMPTED_ORPHAN_SECONDS=900
 
 # Contiguous high-port window [START, END) used for probe listeners.
 SAMPLE_PORT_WINDOW_START=18000
 SAMPLE_PORT_WINDOW_END=30000
+
+# Per-tick sampling. Both keys are optional: a configuration written before they
+# existed (or one that leaves them empty) keeps working with the defaults below.
+#
+# GUARD_MANAGED_EVERY - run the non-gating drift diagnostic once every N guard
+# ticks. The gating comparison (firewall-baseline.sh --check-owned) and any
+# repair still run on every tick; only the second, purely diagnostic
+# classification of the same capture is sampled, and it reuses that capture
+# instead of reading the kernel again. One line `drift: not sampled this tick`
+# is appended to LOG_DIR/firewall.log on the first non-sampled tick of a gap.
+# 1 = every tick (the pre-sampling behaviour). Default 10 ticks (about 5 min at
+# GUARD_TICK=30).
+GUARD_MANAGED_EVERY=10
+#
+# HEALTH_EXTERNAL_EVERY - seconds between external 204 probes through the health
+# inbound. The local proof (pid, starttime, argv, listener socket inode) still
+# runs on every tick. 0 = probe every tick (the pre-sampling behaviour).
+# Default 300 s. After a failed probe the next attempt is delayed 60 s, then
+# 120 s, then 300 s (cap); a success, a new generation or a restart resets it.
+HEALTH_EXTERNAL_EVERY=300

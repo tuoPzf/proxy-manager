@@ -2,18 +2,31 @@
 
 本文件描述在干净的 Linux 主机上从零安装控制端。每一步都以 `root` 执行。文中路径是包的缺省值；每一项都是配置值，安装前可以修改，修改后下面的命令必须使用同一组值。
 
+## 0. 六包 + 一个订阅 URL
+
+整套交付是六个包：三个设备包（Linux、Android、Windows）、一个控制端包、一个中转（relay）包和一个订阅出口（egress）包。控制端是唯一需要业务输入的地方——一个订阅 URL 加上设备清单；中转包安装在甲方自有的境外 VPS 上，由控制端/第一跳显式引用，不参与订阅与控制面；egress 包安装在控制端本机，提供 `127.0.0.1` 上的回环 SOCKS5 出口，供控制端拉取订阅，不参与设备发布。其余全部在包内：
+
+```sh
+sh install.sh --subscription-file /root/example/sub.url \
+  --device 'id=web1,platform=linux,host=10.0.0.5,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
+```
+
+控制端每轮从这个 URL 拉取候选节点、在本机采样、生成快照，再通过 `ssh`/`scp` 把快照发布到每个已启用的设备；设备包只负责领取快照、生成运行代并切换 Xray。订阅 URL 不进入设备包，设备也不需要出网拉订阅。
+
 ## 1. 包清单与安装顺序
 
-四个归档由同一份源码树构建，归档名就是解开后的目录名。
+六个归档由同一份源码树构建，归档名就是解开后的目录名。
 
 | 归档名 | 解压目录 | 角色 | 安装在哪台机器 |
 | --- | --- | --- | --- |
-| `proxy-agent-linux-1.0.0.tar.gz` | `proxy-agent-linux-1.0.0/` | 设备包（agent） | Linux 设备 |
-| `proxy-agent-android-1.0.0.tar.gz` | `proxy-agent-android-1.0.0/` | 设备包（agent） | Android 设备 |
-| `proxy-agent-windows-1.0.0.zip` | `proxy-agent-windows-1.0.0/` | 设备包（agent） | Windows 设备 |
-| `proxy-distributor-1.0.0.tar.gz` | `proxy-distributor-1.0.0/` | 控制端 | 控制端主机 |
+| `proxy-agent-linux-1.1.0.tar.gz` | `proxy-agent-linux-1.1.0/` | 设备包（agent） | Linux 设备 |
+| `proxy-agent-android-1.1.0.tar.gz` | `proxy-agent-android-1.1.0/` | 设备包（agent） | Android 设备 |
+| `proxy-agent-windows-1.1.0.zip` | `proxy-agent-windows-1.1.0/` | 设备包（agent） | Windows 设备 |
+| `proxy-distributor-1.1.0.tar.gz` | `proxy-distributor-1.1.0/` | 控制端 | 控制端主机 |
+| `proxy-relay-1.1.0.tar.gz` | `proxy-relay-1.1.0/` | 中转（relay） | 甲方自有的境外 VPS |
+| `proxy-egress-1.1.0.tar.gz` | `proxy-egress-1.1.0/` | 订阅出口（egress） | 控制端主机 |
 
-安装顺序固定：先装三个 agent 包，最后装 `proxy-distributor`。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
+安装顺序固定：先装三个 agent 包，再装 `proxy-distributor`；`proxy-relay` 独立安装在中转 VPS 上，不参与控制端的发布顺序，只在需要第二跳时由控制端/第一跳引用。`proxy-egress` 同样独立安装，位置是控制端主机，不参与控制端的发布顺序；它读取已安装的控制端配置里的 `relay.profiles.<profile>`，因此通常放在控制端安装（或至少写好 `relay` 配置）之后，装完再把 `sources.egress` 指向它的回环端口；不用 egress 时控制端可以继续直连订阅。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
 
 ## 2. 前置条件
 
@@ -22,7 +35,7 @@
 - 带 systemd 与 `systemctl` 的 Linux。
 - `python3` 3.8 或更新，位于配置项 `python` 指定的路径。
 - `jq` 1.6 或更新。
-- 系统 OpenSSH 客户端：`ssh` 与 `scp`（控制端只用它连设备，不再需要 Ansible）。
+- 系统 OpenSSH 客户端：`ssh` 与 `scp`（控制端只用它连设备，不再需要额外的配置管理工具）。
 - `curl`，每次订阅拉取都使用它。
 - `sha256sum` 与 `flock`（coreutils / util-linux）。
 - `systemd-analyze`，用于 unit 校验（可选；命令缺失时安装器给出警告）。
@@ -35,7 +48,7 @@
 - 控制端已有一把可登录该设备的私钥；设备上已登记对应公钥。私钥路径写在 devices 文档的 `transport.key`，必须是绝对路径。
 - 主机密钥已核对：`transport.ssh.known_hosts` 指向已知主机文件，`transport.ssh.strict_host_key` 取 `yes`（最严，推荐）、`accept-new` 或 `no`。使用 `yes` 时先手工 `ssh-keyscan` 并把结果核对后写入该文件。
 - 设备的 `transport.host`、`port`、`user` 可从控制端直接登录；需要跳板时在 `transport.proxy_command` 写完整的 `ProxyCommand` 值（例如 `ssh -W %h:%p jump-host`），其中不得包含换行或其他控制字符。
-- 设备端包头目录（`platform.*.package_root`）对发布账户可写；不可写时给该账户配 `sudo -n` 规则，并在该设备 `transport` 里写 `"sudo": true`。sudo 只用于 Linux 发布脚本；Android 用 `su -c`，Windows 用管理员账户登录。
+- 设备端包头目录（`platform.*.package_root`）对发布账户可写；不可写时给该账户配 `sudo -n` 规则，并在该设备 `transport` 里写 `"privilege": "sudo"`。Android 用 `su -c`（`"privilege": "su"`），Windows 用管理员账户登录（`"privilege": "admin"`）。
 - 远端暂存目录（`stage_dir` / `paths.stage`）必须存在且发布账户可写：Linux/Android 用 `mktemp -d` 在那里创建私有 stage，Windows 由发布器创建 `C:\ProgramData` 下的 stage 目录。
 
 设备包引擎资产。构建阶段把校验、采样、评分与规范化委派给一套 jq + shell 引擎。本包在 `<root>/core` 下自带一份，下面的相对路径就指向它。要改用某个设备包的安装，写绝对路径：
@@ -44,10 +57,10 @@
 "engine": {
   "shell": "/bin/sh",
   "jq": "/usr/bin/jq",
-  "validate": "/opt/proxy-distributor/core/validate.sh",
-  "sample": "/opt/proxy-distributor/core/sample.sh",
-  "score": "/opt/proxy-distributor/core/score.jq",
-  "jq_lib": "/opt/proxy-distributor/core"
+  "validate": "/opt/proxy-manager/distributor/core/validate.sh",
+  "sample": "/opt/proxy-manager/distributor/core/sample.sh",
+  "score": "/opt/proxy-manager/distributor/core/score.jq",
+  "jq_lib": "/opt/proxy-manager/distributor/core"
 }
 ```
 
@@ -56,8 +69,8 @@
 ## 3. 放置与校验
 
 ```sh
-tar -xf proxy-distributor-1.0.0.tar.gz
-cd proxy-distributor-1.0.0
+tar -xf proxy-distributor-1.1.0.tar.gz
+cd proxy-distributor-1.1.0
 sha256sum -c MANIFEST.sha256
 ```
 
@@ -69,22 +82,36 @@ sha256sum -c MANIFEST.sha256
 
 | 项 | 缺省值 |
 | --- | --- |
-| 安装根目录 | `/opt/proxy-distributor` |
-| 运行期状态 | `/var/lib/proxy-distributor` |
-| 配置文件 | `/etc/proxy-distributor/config.json` |
+| 安装根目录 | `/opt/proxy-manager/distributor` |
+| 运行期状态 | `/var/lib/proxy-manager/distributor` |
+| 配置文件 | `/etc/proxy-manager/config.json` |
 | unit 目录 | `/etc/systemd/system` |
 | 解释器 | `/usr/bin/python3` |
 
-### 4.1 配置文件
+### 4.1 安装即初始化
 
-文件不存在时，安装器从 `config/config.example.json` 生成配置，并填入命令行给出的安装路径。需要先检查时手动复制：
+`install.sh` 一次完成安装与初始化。四个输入：一个订阅 URL（`--subscription-file FILE` 或 stdin，不接受 URL 作为普通参数）、可重复的 `--device`、可选 `--rules-file`，以及主机布局。安装器据此生成：
+
+- `config.json`（`0600`）；
+- `<state>/devices.json`、`<state>/rules.json`（`0600`，schema 校验通过）；
+- `<state>/sources/default.url`（`0600`）、`<state>/sources/sources.json`（`0600`）；
+- `<state>/known_hosts`（`0600`）。
 
 ```sh
-install -d -m 0755 /etc/proxy-distributor
-install -m 0600 config/config.example.json /etc/proxy-distributor/config.json
+sh install.sh \
+  --subscription-file /root/example/sub.url \
+  --device 'id=web1,platform=linux,host=10.0.0.5,port=22,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
 ```
 
-示例是完整的：每个键都必需，代码侧没有回退值，因此删键或拼错会直接校验失败，而不是静默取缺省值。至少检查：
+`--device` 的字段：`id`、`platform`（`linux|android|windows`）、`host`、`port`（缺省 22）、`user`、`key`（绝对路径），以及 `sudo=yes`、`su=yes`、`admin=yes` 三选一；可选 `enabled=no`、`health_port=N`、`proxy_command=..`。不带 `--device` 时生成空的设备清单，之后用 `bin/add-device` 追加。
+
+生成的设备条目带 `paths.jq`（三种平台都有）：这是设备端发布提交时使用的 jq **绝对路径**，取自 `platform.<platform>.jq`（即该设备包安装时的 `JQ_BIN` / `binaries.jq`）。发布前控制端会先在设备上执行一次 `test -x`，不存在或不可执行即以 `jq-missing` 失败；设备端提交脚本也只接受绝对路径，不再通过远端 `PATH` 查找 jq。设备条目缺少 `paths.jq` 会被直接拒绝（`invalid-device`），不再从包根推导。
+
+`--rules-file` 缺省使用包内 `config/rules.default.json`，它在安装前通过 schema/语义校验。状态目录已存在时安装器拒绝初始化；配置已存在时同样拒绝。
+
+安装后先运行 `bin/doctor --config <config>`；它检查工具（优先包内 `vendor/`）、`vendor/xray-<arch>`、四个文档的存在与权限、state 与 sources 同卷、订阅可拉取并解析（不打印内容），以及每台设备的 SSH 主机密钥与提权预检（`--skip-remote` 可跳过远端检查）。安装器不启用也不启动 timer。
+
+### 4.2 配置文件
 
 | 键 | 含义 |
 | --- | --- |
@@ -95,37 +122,42 @@ install -m 0600 config/config.example.json /etc/proxy-distributor/config.json
 | `python` | 渲染出的 unit 使用的解释器 |
 | `units.service` / `units.timer` | unit 名称 |
 | `schedule.*` | 开机延迟、周期、随机延迟、启动/停止超时 |
-| `controller.devices_file` | devices 文档，相对配置目录 |
-| `controller.rules_file` | rules 文档，相对配置目录 |
-| `controller.old_writer_units` | 必须处于非活动状态的退役 unit |
+| `controller.devices_file` | devices 文档（绝对路径） |
+| `controller.rules_file` | rules 文档（绝对路径） |
+| `controller.wait_apply` | 单轮等待设备应用回执的总预算（秒）；到点仍未终态则保留 inflight 屏障 |
+| `controller.receipt_poll_min` | 回执轮询的首次间隔（秒，缺省 1），之后按 2 倍递增 |
+| `controller.receipt_poll_max` | 回执轮询间隔上限（秒，缺省 8）；达到后固定按上限再叠加抖动 |
+| `controller.receipt_poll_jitter` | 抖动比例（0–1，缺省 0.25）；实际间隔落在 `[base, base×(1+jitter)]` |
 | `engine.*` | jq + shell 引擎资产 |
 | `sources.private_dir` | 私有订阅目录 |
 | `sources.egress` | 订阅出口（`none`、`socks5`、`http`） |
 | `transport.ssh.known_hosts` | 已知主机文件（`-o UserKnownHostsFile`） |
 | `transport.ssh.connect_timeout` | 每次 `ssh`/`scp` 的连接超时（秒） |
+| `transport.ssh.command_timeout` | 已建立连接后单条 `ssh`/`scp` 命令的硬超时（秒，缺省 120，可选） |
 | `transport.ssh.strict_host_key` | `yes`、`accept-new` 或 `no`（`-o StrictHostKeyChecking`） |
 | `transport.methods` | 本次安装允许使用的传输方式（当前为 `ssh`） |
 | `platform.*` | 设备端包根目录、暂存目录与前缀 |
 | `snapshot.*` | 批大小、采样并发、入选节点上限 |
 
+回执等待与超时。发布提交之后，控制端按 `controller.receipt_poll_min → max` 的指数退避（1s → 2s → 4s → 8s，达到上限后固定）轮询设备回执，并叠加不超过 `receipt_poll_jitter` 的抖动；总预算仍由 `controller.wait_apply`（以及结算时的 `--settle-wait`）决定，读到匹配的终态回执立刻停止，不再等待。这取代了旧的 0.1 秒固定忙等。`transport.ssh.command_timeout` 是已建立连接后单条命令的硬超时：超时只算“本次探测失败”，既不算提交成功也不算失败——提交后超时仍按 `committed-unknown` 报告并保留 inflight 屏障，回执探测超时则继续按退避重试直到预算耗尽。
+
 校验：
 
 ```sh
-python3 lib/config.py --config /etc/proxy-distributor/config.json \
+python3 lib/config.py --config /etc/proxy-manager/config.json \
   --schema config/config.schema.json --validate
 ```
 
-### 4.2 私有订阅材料
+### 4.3 私有订阅材料
 
-配置为 `sources.private_dir` 的目录（缺省 `/var/lib/proxy-manager/secrets`）只由拉取阶段读取。它必须在首次运行之前存在，属主是运行控制器的账户，权限 `0700`；其中每个文件权限 `0600`。
+`install.sh` 已把缺省订阅写入 `<state>/sources` 并生成注册表；平时用 `bin/set-subscription --config <config> --file URL`（或 stdin）替换，用 `bin/add-device` 追加设备。配置为 `sources.private_dir` 的目录（缺省 `/var/lib/proxy-manager/distributor/sources`）只由拉取阶段读取，属主是运行控制器的账户，权限 `0700`；其中每个文件权限 `0600`。
 
 布局：
 
 ```
-/var/lib/proxy-manager/secrets/
+/var/lib/proxy-manager/distributor/sources/
   sources.json                 source 注册表（schema 1）
-  owner_primary.url            一行：HTTPS 订阅 URL
-  owner_bounded.url            每个 source 一行
+  default.url                  一行：HTTPS 订阅 URL
 ```
 
 `sources.json`：
@@ -134,17 +166,9 @@ python3 lib/config.py --config /etc/proxy-distributor/config.json \
 {
   "schema": 1,
   "sources": {
-    "owner_primary": {
+    "default": {
       "enabled": true,
-      "url_file": "/var/lib/proxy-manager/secrets/owner_primary.url"
-    },
-    "owner_bounded": {
-      "enabled": true,
-      "url_file": "/var/lib/proxy-manager/secrets/owner_bounded.url",
-      "filter": "ss_bounded",
-      "max_nodes": 4,
-      "enforce_verified_tls": true,
-      "quarantined_node_hashes": []
+      "url_file": "/var/lib/proxy-manager/distributor/sources/default.url"
     }
   }
 }
@@ -164,66 +188,42 @@ python3 lib/config.py --config /etc/proxy-distributor/config.json \
 
 因此前置条件二者之一，必须在安装前确定：主机能直连订阅主机的 HTTPS，或本地代理已在配置的 host 与 port 上监听。没有内建代理；`sources.egress` 未设置或非法时拉取以 `schema-invalid` 失败，不会退到其他路线。
 
-### 4.3 设备清单与规则
+供应商差异（实测，2026-12）：
 
-一轮运行由两份文档驱动。两者都是普通 JSON，由引擎分别按 `schema/devices.schema.json` 与 `schema/rules.schema.json` 校验；没有生成器，也没有隐藏状态，两份文档都不携带凭据。
+- 有供应商对 User-Agent 或来源 IP 敏感：不带 Clash 类 UA、或从机房 IP 直连时返回 `200` 但**空正文**（或 `403`）。拉取器固定按 `clash.meta` → `v2rayN` 依次尝试；两者都拿不到内容时该源计空，不会报节点可用。
+- 同一家订阅在不同出口下返回不同节点集：控制端 `sources.egress` 指向本机代理时能拿到完整列表（含 VLESS REALITY），直连时可能被拒绝。构建前用 `bin/pd-status` 或一次 `bin/pd-snapshot` 确认每个源的实际导入数。
+- VLESS + REALITY 节点要进快照，来源需设 `"enforce_verified_tls": true`（去掉 Clash 的 `skip-cert-verify` 选项，不是关闭校验）；AnyTLS 当前 Xray 不支持，会以 `unsupported-protocol` 跳过。
 
-| 文档 | 缺省路径 | 内容 |
-| --- | --- | --- |
-| devices | `controller.devices_file`，相对配置目录 | 设备 id、平台、传输方式与主机名、命令、已安装的 package/config/state 路径、健康端口，可选的 owner 规则/入站/DNS |
-| rules | `controller.rules_file`，相对配置目录 | 探针 URL 与大小、池定义（站点检查、take、域名、空池策略）、缺省池 |
+### 4.4 设备清单与规则
 
-- `transport` 声明如何用 SSH 到达设备，并携带每台设备的连接参数：
-  `{"method": "ssh", "host": "…", "port": 22, "user": "…", "key": "/path/id_ed25519", "proxy_command": "…", "sudo": false}`。
-  `port` 可省略（默认 22），`proxy_command` 与 `sudo` 可选。认证材料只存在于控制端的私钥文件与 SSH agent 中，从不进入这两份文件。
-  Windows 设备可再加 `paths.stage` 指定本次使用的完整 stage 路径（必须是 `<platform.windows.package_root>\<stage_prefix><32 hex>` 且不得预先存在）；省略时在该包根目录下创建。
+`install.sh` 已生成 `devices.json` 与 `rules.json`（均为 `0600`），路径来自配置的 `controller.devices_file` 与 `controller.rules_file`。两者都是普通 JSON，由引擎按 `schema/devices.schema.json` 与 `schema/rules.schema.json` 校验；不携带凭据。
 
-```json
-{
-  "schema_version": 1,
-  "devices": [
-    {
-      "id": "example-device",
-      "platform": "linux",
-      "enabled": true,
-      "transport": {
-        "method": "ssh",
-        "host": "192.0.2.10",
-        "port": 22,
-        "user": "root",
-        "key": "/root/.ssh/id_ed25519",
-        "proxy_command": "ssh -W %h:%p jump-host",
-        "sudo": true
-      },
-      "commands": {"apply": "/opt/proxy-package/bin/apply.sh"},
-      "paths": {
-        "config": "/opt/proxy-package/config.json",
-        "state": "/opt/proxy-package/state",
-        "package": "/opt/proxy-package"
-      },
-      "health_port": 1080
-    }
-  ]
-}
-```
-
-`proxy_command` 与 `sudo` 可省略；`port` 省略时为 22。
-- `controller.old_writer_units` 中的退役 unit 仍处于活动状态时 `--apply` 拒绝运行，先停掉旧的写入方。
+- 设备条目由 `--device` 或 `bin/add-device` 生成，transport 固定为 SSH，并携带每台设备的连接参数：`{"method": "ssh", "host": "…", "port": 22, "user": "…", "key": "/path/id_ed25519", "privilege": "sudo|su|admin"}`。认证材料只存在于控制端的私钥与 SSH agent 中。
+- 规则缺省使用包内 `config/rules.default.json`；`--rules-file` 可替换。两份文档在安装时、追加设备时和每轮运行前都经过校验。
 - 一轮运行之前校验两份文档；控制器把同样的检查作为 gate 执行：
 
 ```sh
-<root>/core/validate.sh devices /etc/proxy-distributor/devices.json
-<root>/core/validate.sh rules   /etc/proxy-distributor/rules.json
+<root>/core/validate.sh devices <state>/devices.json
+<root>/core/validate.sh rules   <state>/rules.json
 ```
 
 gate 失败报告为 `invalid-configuration`、退出 `2`，不发布任何内容。
 
 ## 5. 安装
 
+`--dry-run` 与正式安装使用同一组必需输入；两者都不能省略订阅文件与设备参数（与 §4.1 的命令一致）：
+
 ```sh
-./install.sh --dry-run
-./install.sh
+sh install.sh --dry-run \
+  --subscription-file /root/example/sub.url \
+  --device 'id=web1,platform=linux,host=10.0.0.5,port=22,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
+
+sh install.sh \
+  --subscription-file /root/example/sub.url \
+  --device 'id=web1,platform=linux,host=10.0.0.5,port=22,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
 ```
+
+安装器在解析参数后立即读取订阅（`--subscription-file FILE`，或 `-`/stdin），缺失且 stdin 是终端时以用法错误（退出 `2`）停止，不会带着空 URL 继续。`--dry-run` 仍然读取并校验订阅、设备清单、manifest 与目标，只是不提交任何内容；正式安装再执行暂存与提交。
 
 `install.sh` 是事务化的：
 
@@ -258,10 +258,10 @@ timer 在开机后运行一次补跑轮次，之后在上一轮结束后按配�
 ## 7. 验证
 
 ```sh
-/usr/bin/python3 /opt/proxy-distributor/lib/config.py \
-  --config /etc/proxy-distributor/config.json --validate
-/opt/proxy-distributor/bin/pd-status \
-  --config /etc/proxy-distributor/config.json
+/usr/bin/python3 /opt/proxy-manager/distributor/lib/config.py \
+  --config /etc/proxy-manager/config.json --validate
+/opt/proxy-manager/distributor/bin/pd-status \
+  --config /etc/proxy-manager/config.json
 systemctl cat proxy-distributor.service proxy-distributor.timer
 ```
 
@@ -270,8 +270,8 @@ systemctl cat proxy-distributor.service proxy-distributor.timer
 前台跑一轮 fetch：
 
 ```sh
-/opt/proxy-distributor/bin/proxy-distributor \
-  --config /etc/proxy-distributor/config.json
+/opt/proxy-manager/distributor/bin/proxy-distributor \
+  --config /etc/proxy-manager/config.json
 ```
 
 预期：退出 `0` 且 `status=success`；或至少一个 source 失败而其余成功时退出 `1`、`status=degraded`。每次运行都会在 `<state>/runs/<run-id>/journal.json` 写一份 journal。
@@ -279,8 +279,8 @@ systemctl cat proxy-distributor.service proxy-distributor.timer
 跑一轮 apply：
 
 ```sh
-/opt/proxy-distributor/bin/proxy-distributor \
-  --config /etc/proxy-distributor/config.json --apply
+/opt/proxy-manager/distributor/bin/proxy-distributor \
+  --config /etc/proxy-manager/config.json --apply
 ```
 
 它需要私有订阅源、引擎资产与可达的 SSH 目标。退出码见 `docs/CONTRACT.md`。

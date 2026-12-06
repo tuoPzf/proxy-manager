@@ -11,8 +11,8 @@ umask 077
 PKG_ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd) || exit 1
 . "$PKG_ROOT/lib/common.sh"
 . "$PKG_ROOT/lib/paths.sh"
-. "$PKG_ROOT/lib/lock.sh"
 . "$PKG_ROOT/lib/json.sh"
+. "$PKG_ROOT/contract/lock.sh"
 
 json=no
 case ${1:-} in
@@ -32,6 +32,16 @@ unit_state() { # UNIT
     printf '%s\n' "$us_state"
 }
 
+lock_class() { # LOCKFILE -> busy|free|unknown
+    lc_rc=0
+    pm_lock_probe "$1" 2>/dev/null || lc_rc=$?
+    case $lc_rc in
+        0) printf 'busy\n' ;;
+        1) printf 'free\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
 version=unknown
 if regular "$PREFIX/VERSION"; then
     version=$(sed -n '1p' "$PREFIX/VERSION" | tr -d '\r')
@@ -41,27 +51,30 @@ device=
 if regular "$DEVICE_FILE"; then
     device=$(sed -n '1p' "$DEVICE_FILE" | tr -d '\r') || device=
 fi
-applied_version=$(json_get_nonnull "$APPLIED_STATE" '.applied_version' || true)
-snapshot_id=$(json_get_nonnull "$APPLIED_STATE" '.applied_snapshot_id' || true)
-last_error=$(json_get_nonnull "$APPLIED_STATE" '.last_error' || true)
-last_result=
-if regular "$RESULT_STATE"; then
-    last_result=$(sed -n '1p' "$RESULT_STATE" | tr -d '\r') || last_result=
-fi
-[ -n "$last_result" ] || last_result=$(json_get_nonnull "$APPLIED_STATE" '.last_result' || true)
+applied_version=$(json_get_nonnull "$APPLIED_STATE" '.version' || true)
+snapshot_id=$(json_get_nonnull "$APPLIED_STATE" '.snapshot_id' || true)
+applied_gen=$(json_get_nonnull "$APPLIED_STATE" '.gen' || true)
+last_error=''
+last_result=$(json_get_nonnull "$APPLIED_STATE" '.result' || true)
 
 pending=false
 [ ! -e "$PENDING_STATE" ] && [ ! -L "$PENDING_STATE" ] || pending=true
 inbox_ready=false
-[ ! -e "$INBOX_DIR/.ready" ] && [ ! -L "$INBOX_DIR/.ready" ] || inbox_ready=true
+for b in "$INBOX_DIR"/bundle-*; do
+    [ -d "$b" ] && [ ! -L "$b" ] && [ -f "$b/bundle.json" ] && inbox_ready=true
+done
 inbox_attempted=false
-[ ! -e "$INBOX_DIR/.attempted" ] && [ ! -L "$INBOX_DIR/.attempted" ] || inbox_attempted=true
+for b in "$INBOX_DIR"/claimed-*; do
+    [ -d "$b" ] && [ ! -L "$b" ] && inbox_attempted=true
+done
 
 service=$(unit_state "$GUARD_UNIT")
 apply_service=$(unit_state "$APPLY_UNIT")
 timer_service=$(unit_state "$TIMER_UNIT")
-lock_apply=$(lock_status "$STATE_DIR/apply.lock.d")
-lock_install=$(lock_status "$STATE_DIR/install.lock.d")
+lock_apply=$(lock_class "$STATE_DIR/apply.lock")
+# install/upgrade/uninstall take the same kernel transaction lock, so the
+# installer view is the transaction view (one kernel flock for all writers).
+lock_install=$lock_apply
 
 set -- \
     prefix "$PREFIX" \

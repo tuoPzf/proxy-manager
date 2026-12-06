@@ -1,0 +1,15 @@
+[Unit]
+Description=Xray Service (proxy-manager managed configuration)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-@XRAY_TARGET_ENV@
+ExecStart=@XRAY_BIN@ run -config ${PM_XRAY_CONFIG}
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 Description=Proxy package Linux health guard
 Documentation=file:@PREFIX@/docs/README.md
 After=network-online.target @XRAY_UNIT@
-ConditionFileIsExecutable=@PREFIX@/core/check-pools.sh
+ConditionFileIsExecutable=@PREFIX@/core/apply-v11.sh
 StartLimitIntervalSec=10min
 StartLimitBurst=4
 

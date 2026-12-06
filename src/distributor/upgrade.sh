@@ -160,8 +160,13 @@ PY
 install_file() {
     src=$1
     rel=${src#"$here"/}
+    # Same rule as install.sh: the packaged vendor binaries (curl/jq/xray) are
+    # executables, so an upgrade must not strip their mode. Hashing a file says
+    # nothing about whether it can still be run.
     case $rel in
         bin/*|*.sh) mode=0755 ;;
+        vendor/*/xray*|vendor/*/jq*|vendor/*/curl*) mode=0755 ;;
+        vendor/xray*|vendor/jq|vendor/curl) mode=0755 ;;
         *) mode=0644 ;;
     esac
     dest=$root/$rel

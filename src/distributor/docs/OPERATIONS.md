@@ -66,16 +66,13 @@ pd-status --config <config> --json --limit 20
 - `apply_status` 为 `applied`、`applied-degraded` 或 `skipped`；
 - `snapshot_id`、`attempt_snapshot_id` 与 `applied_snapshot_id` 都等于已发布的快照 id。
 
-`cleanup=unconfirmed` 表示 bundle 已在设备上生效，但发布方本地的清理无法确认（仅 Windows）。这样的轮次报告为 `degraded`，不是 `failed`。
+## 6. attempt 与屏障
 
-## 6. attempt 标记
-
-三个发布器共用一条规则：
-
-- 切换成功时发布器写 `inbox/.attempted`，再写 `inbox/.ready`。设备端 agent 开始 apply 时删除 `.ready`。
-- 之后的发布若发现 `.attempted`，会读取设备的上次结果。若为终态值（`applied`、`applied-degraded`、`failed`、`skipped`、`disabled`），标记被清除，发布继续；否则发布方以退出 `75`（Windows 上为 `inbox-busy`）拒绝，收件箱保持不动。
-
-这防止在上一份应用结果未知的收件箱上发布新 bundle。
+- 每个设备一次只允许一个未解决的 attempt。控制器在 `<state>/publish/_inflight/<device>.json` 记录它，并用同目录的 `flock` 串行化。
+- 上一次 attempt 未结算时，新 attempt 直接记 `publish_status=failed`、`error=redelivery-blocked`，不会上传任何内容。
+- 另一进程正在发布同一设备时记 `error=device-busy`。
+- 设备端提交完成但 flush 未证实时记 `publish_status=unknown`、`error=committed-unknown`；bundle 已可领取，下一轮读到匹配的终态回执后清除屏障。
+- attempt 为小写 UUIDv4，只能使用一次；设备已有同一 attempt 的回执时以 `PUBLISH-ERROR:attempt-collision` 拒绝。
 
 ## 7. 恢复
 
@@ -87,11 +84,9 @@ pd-status --config <config> --json --limit 20
 
 **构建失败。** 错误代码指出失败的检查（例如 `no-eligible-nodes`、`invalid-generated-snapshot`、`publish`）。版本计数器只在 bundle 发布之后前进，因此构建失败不消耗版本号。
 
-**分发失败。** 检查逐设备回执。`publish_status=failed` 且 `error=publish-failed` 表示发布器拒绝；`publish_status=unknown` 表示结果无法判定。`apply_status=failed` 表示设备报告了最终失败；有错误代码时，它是设备自己的固定代码。
+**分发失败。** 检查逐设备回执：`error=publish-failed` 表示设备在提交点之前拒绝；`error=committed-unknown`（`publish_status=unknown`）表示 bundle 可能已就位，等待设备回执，不要手工重发；`error=redelivery-blocked` 表示上一次 attempt 仍未结算；`error=device-busy` 表示另一进程持有该设备的发布锁；`error=attempt-collision` 表示 attempt 被重复使用。
 
-**Windows `publish-interrupted`。** 上一次运行在 pending 与 done 记录之间被停止。设备保留 `state\publish-pending.json` 与一份 `inbox-old-*` 备份。检查收件箱、备份与设备 apply 结果，只有在确认收件箱内容完好后才手工删除 pending 记录。
-
-**退役写入方仍在活动。** 当 `controller.old_writer_units` 中任一 unit 正在运行或状态未知时，gate `old-writer-active-or-unknown` 拒绝执行。先有意停掉它；`--force-old-writer-stopped` 只为刚刚完成该操作的运行者存在。
+**设备侧回执缺失。** 保持 `<state>/publish/_inflight/<device>.json` 不动，先确认设备是否已领取并应用；只有读到匹配的终态回执才会结算该 attempt。
 
 ## 8. 版本计数器
 

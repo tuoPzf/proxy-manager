@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/proxy-egress/egress.schema.json",
+  "title": "proxy-egress relay profile",
+  "description": "One entry of relay.profiles in the controller configuration: the Shadowsocks-2022 landing the egress renders as its 443 outbound. host, port, method and password are required; network and protocol are optional and may only name the values the renderer supports.",
+  "type": "object",
+  "required": ["host", "port", "method", "password"],
+  "properties": {
+    "host": {
+      "description": "Relay address as the egress dials it (IP literal or host name).",
+      "type": "string",
+      "minLength": 1
+    },
+    "port": {
+      "description": "Relay listening port.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "method": {
+      "description": "Only Shadowsocks-2022 AEAD is supported by the relay package.",
+      "const": "2022-blake3-aes-256-gcm"
+    },
+    "password": {
+      "description": "Base64 of exactly 32 bytes: 43 base64 characters plus one '=' pad.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{43}=$"
+    },
+    "network": {
+      "description": "TCP only; UDP is deliberately not carried by the relay.",
+      "const": "tcp"
+    },
+    "protocol": {
+      "description": "The only upstream protocol the renderer emits.",
+      "const": "shadowsocks"
+    }
+  },
+  "additionalProperties": true,
+  "definitions": {
+    "controllerEnvelope": {
+      "description": "The part of the controller configuration this package reads.",
+      "type": "object",
+      "required": ["relay"],
+      "properties": {
+        "relay": {
+          "type": "object",
+          "required": ["profiles"],
+          "properties": {
+            "profiles": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {"$ref": "#"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

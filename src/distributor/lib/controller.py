@@ -157,6 +157,7 @@ class Controller:
         self.journal_path = None
         self.devices_file = config.controller_path('controller.devices_file')
         self.rules_file = config.controller_path('controller.rules_file')
+        self.publish_state = None
         self.config_path = str(Path(config.source).resolve()) if config.source else ''
 
     # -- journal helpers -------------------------------------------------
@@ -241,10 +242,6 @@ class Controller:
             return self.gate('lock-busy', contract.EXIT_BUSY, 'busy')
         except (OSError, ValueError, gates.GateError):
             return self.gate('internal-error', contract.EXIT_CONFIG)
-        if not self.opts.force_old_writer_stopped:
-            units = self.config.get('controller.old_writer_units') or []
-            if not gates.old_writer_stopped(units):
-                return self.gate('old-writer-active-or-unknown', contract.EXIT_CONFIG)
         try:
             valid = (gates.validate_document(self.config, 'devices', self.devices_file) and
                      gates.validate_document(self.config, 'rules', self.rules_file))
@@ -301,6 +298,11 @@ class Controller:
             receipts = state_module.private_dir(self.state / 'receipts')
             receipt_dir = receipts / CTX['run_id']
             receipt_dir.mkdir(mode=0o700)
+            # Durable v1.1 publish state (inflight barriers + delivery records).
+            # It lives beside the runs, not inside one, so an unresolved
+            # delivery keeps blocking a re-delivery across controller restarts.
+            # private_dir returns the absolute path the publisher requires.
+            self.publish_state = state_module.private_dir(self.state / 'publish')
             work = state_module.private_dir(self.run_dir / 'work')
             bundles = state_module.private_dir(self.run_dir / 'bundles')
             version = self.state / 'version'
@@ -354,10 +356,11 @@ class Controller:
             CTX.update(stage='distribution', sid=sid, manifest=devices)
             if SIGNAL['received'] is not None:
                 return self.terminate()
-            rc = run_stage([sys.executable, '-B', str(HERE / 'publish.py'),
+            rc = run_stage([sys.executable, '-B', str(HERE / 'v11' / 'distribute.py'),
                             '--config', self.config_path,
                             '--bundle', str(bundle), '--devices', str(self.devices_file),
                             '--out', str(receipt_dir),
+                            '--publish-state', str(self.publish_state),
                             '--parallel', str(self.opts.parallel),
                             '--wait-apply', str(self.opts.wait_apply)], False, contract.DISTRIBUTION_GRACE_S)[0]
             if SIGNAL['received'] is not None:
@@ -449,8 +452,6 @@ def parse_args(argv):
     parser.add_argument('--sources-dir', help='private parent for the fresh sources-run directory')
     parser.add_argument('--state', help='state root; also the lock root')
     parser.add_argument('--config', help='configuration file')
-    parser.add_argument('--force-old-writer-stopped', action='store_true',
-                        help='override the retired-writer gate only after stopping it independently')
     args = parser.parse_args(argv)
     if args.apply and args.dry_run:
         parser.error('--apply and --dry-run are mutually exclusive')
