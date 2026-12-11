@@ -45,7 +45,7 @@ systemctl is-active proxy-distributor.service
 预期表现：
 
 - `is-enabled` 变 `enabled`，`is-active` 变 `active`；
-- **首次启用会立刻补跑一轮**（`OnBootSec=15min` 的开机补跑trigger 在主机已运行超过 15 分钟后，
+- **首次启用会立刻补跑一轮**（`OnBootSec=15min` 的开机补跑触发点在主机已运行超过 15 分钟后，
   启用即视为已到期，再加 `RandomizedDelaySec` 的 0–5 分钟随机延迟）；
 - `list-timers` 的 `LAST` 变成刚才、`NEXT` 暂时为空，`service` 进入 `activating`。
 
