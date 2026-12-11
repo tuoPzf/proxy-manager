@@ -92,6 +92,21 @@ bin/pd-status --config /etc/proxy-manager/config.json
 `--device` 可重复多次；正式执行前先加 `--dry-run` 看计划。订阅 URL 与连接凭据只在控制端
 私有目录中维护，不写入仓库、不进设备包。
 
+### 调度：不启用 timer 就不会更新
+
+控制端只有一个 oneshot 服务，**只有两种触发入口**：手工 `systemctl start proxy-distributor`，
+或者 `proxy-distributor.timer`。设备端不会主动拉取，所以只装包、只跑一轮、不启用 timer，
+整条流水线就等于停在那里：设备会一直用最后一次应用的快照，直到那批节点失效，期间没有任何告警。
+
+```sh
+systemctl enable --now proxy-distributor.timer
+systemctl list-timers proxy-distributor.timer --all
+```
+
+首次启用会立刻补跑一轮（开机补跑触发点已过 + 0–5 分钟随机延迟），之后每 8 小时一次。
+验收口径、失败语义（一台设备掉线会让整轮记 failed，但不会让 timer 停摆）、中断与回滚边界，
+见 [docs/distributor-timer.md](docs/distributor-timer.md)。
+
 ## 测试与验证
 
 各包自带测试，按包运行：
