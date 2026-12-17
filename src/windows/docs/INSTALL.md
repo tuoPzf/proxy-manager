@@ -22,8 +22,8 @@
 ## 3. 放置与校验
 
 ```powershell
-Expand-Archive .\proxy-agent-windows-1.1.0.zip -DestinationPath C:\
-Set-Location C:\proxy-agent-windows-1.1.0
+Expand-Archive .\proxy-agent-windows-1.1.1.zip -DestinationPath C:\
+Set-Location C:\proxy-agent-windows-1.1.1
 ```
 
 解包目录只是包根：`install.ps1` 与 `upgrade.ps1` 从这里执行。安装完成后，查状态和卸载必须用**安装根**（`install_root`，缺省 `C:\ProgramData\proxy-manager`）里的 `status.ps1`、`uninstall.ps1` 副本——解包目录没有 `config\package.config.json`，那里的 `status.ps1` 读不到安装配置，只会提示先进入安装根。
@@ -130,7 +130,7 @@ Set-Location D:\proxy-manager
 .\status.ps1
 ```
 
-在解包目录（如 `C:\proxy-agent-windows-1.1.0`）直接执行那里的 `status.ps1` 会以 `cannot locate the installed configuration; run the copy inside the install root` 报错，并列出它期望的配置路径，而不是把默认安装根的空状态报成“未安装”。
+在解包目录（如 `C:\proxy-agent-windows-1.1.1`）直接执行那里的 `status.ps1` 会以 `cannot locate the installed configuration; run the copy inside the install root` 报错，并列出它期望的配置路径，而不是把默认安装根的空状态报成“未安装”。
 
 ## 7. 验证
 
@@ -141,7 +141,7 @@ Set-Location D:\proxy-manager
 - `xray_state=running`，`base_config=true`；
 - `lock_apply` 在空闲时为 `free`。
 
-降级（`applied_result=applied-degraded`）表示某个池没有探针路径或 fail-closed 空池结构化应答，属于正常结果。
+降级（`applied_result=applied-degraded`）只表示可证明的 fail-closed 空池按设计返回 `empty`，属于正常结果；非空池不可达、探测证据不足或低于最低可用成员数（阈值 `1→1、2→1、3→2、4→2`）都是失败并回滚。`platform_health` 输出逐成员 `MEMBER` 与逐池 `SITE` 行，非 guard 的失败/降级输出保存在 `state\diagnostics\health-last.log`。
 
 真实主机仍须证明：PowerShell 5.1 执行、WinSW 注册与子进程、ACL/SDDL、文件 ID、连接归属以及一次端到端 apply；这些在无 PowerShell 的构建机上只做了结构检查。
 
@@ -174,7 +174,7 @@ Set-Location D:\proxy-manager
 .\uninstall.ps1
 ```
 
-解包目录（如 `C:\proxy-agent-windows-1.1.0`）里的 `uninstall.ps1` 只用于对照，不要在那里执行：它没有 `config\package.config.json`、也没有状态目录，会以 `cannot locate the installed configuration; run the copy inside the install root` 报错退出，而不是当成“没有可卸载内容”。配置存在但读不出时报 `cannot read the installed configuration`；配置可读但脚本目录与其中的 `install_root` 不一致时报 `this script is not in the install root it configures`；配置可读、根也一致但其中 `paths.state` 指向的目录不存在时报 `is not an install root`。
+解包目录（如 `C:\proxy-agent-windows-1.1.1`）里的 `uninstall.ps1` 只用于对照，不要在那里执行：它没有 `config\package.config.json`、也没有状态目录，会以 `cannot locate the installed configuration; run the copy inside the install root` 报错退出，而不是当成“没有可卸载内容”。配置存在但读不出时报 `cannot read the installed configuration`；配置可读但脚本目录与其中的 `install_root` 不一致时报 `this script is not in the install root it configures`；配置可读、根也一致但其中 `paths.state` 指向的目录不存在时报 `is not an install root`。
 
 阻止条件：pending、claim、freeze。顺序固定：先确认脚本位于配置指向的安装根内 → 核验两个服务注册的镜像都落在本包 `bin\` 内 → 停止并 `sc delete` 这两个由本安装创建的服务 → 只删除 `owner_class=package` 且 install-id、`sha256`、`file_id` 全部匹配的文件 → 最后删除安装记录。任一服务删除未确认（`sc delete` 非零）时，卸载停在该步，保留全部包文件与安装记录（`paths.state` 下的 `installed.manifest.json`），退出码 `6`；修复该注册（`sc query <name>` 确认状态，必要时 `sc delete <name>`）后重跑同一命令即可继续。配置的 `paths.state`（默认 `state\`）、`paths.inbox`、`paths.logs`、`config\package.config.json` 与设备 base 配置保留；被改过或身份不明的文件保留并列出。`-KeepServices` 只删文件、保留服务注册。
 

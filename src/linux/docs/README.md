@@ -90,7 +90,8 @@ Environment="XRAY_LOCATION_ASSET=/opt/proxy-manager/share/xray"
 - `core/apply-v11.sh` 是运行期 Xray 配置与 `state/applied.json` 的唯一写入方。`state/pending.json` 存在时它拒绝运行；事务失败时要么恢复上一份可用字节，要么留下明确的未确认状态。
 - `platform/linux/guard.sh` 探测健康，每次失败 reload 一次 Xray；它持有与 apply 相同的 `state/apply.lock` 记录，两者不会重叠。
 - `platform/linux/reload.sh` 对 `XRAY_UNIT` 执行 `systemctl try-restart`，随后确认 unit 处于 active。
-- `platform/linux/health.sh` 只读：退出码 0 健康、2 降级（按设计 fail-closed）、1 失败、125 前置条件不可用。
+- `platform/linux/health.sh` 只读：退出码 0 健康、2 降级（按设计 fail-closed）、1 失败、124 超时、125 前置条件不可用。
+- `core/check-pools.sh` 逐成员探测：每个池成员通过一次性隔离 Xray 的独立回环 SOCKS inbound 探测，不经过生产 balancer；relay 成员按 `dialerProxy` 把 hop 一并纳入。阈值 `1→1、2→1、3→2、4→2`，低于阈值返回 1 并回滚；可证明的 fail-closed 空池返回 2。并发 worker 受 `HEALTH_PROBE_WORKERS`（默认 2，范围 1..8）限制，`HEALTH_TIMEOUT` 预算覆盖预处理、端口选择、Xray 启动与探测。输出保留 `HEALTH/POOLS/PROTECTED/UNVERIFIED` 并逐成员输出 `MEMBER`、逐池输出 `SITE`；失败/降级证据写入 `STATE_DIR/diagnostics/health-last.log`。
 
 ## 退出码
 

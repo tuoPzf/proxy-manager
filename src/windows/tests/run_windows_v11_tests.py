@@ -350,6 +350,15 @@ def test_hooks():
     health = function_body(hooks, 'platform_health')
     check('HealthScript' in health and 'rules.json' in health,
           'health runs the generation own rules plan')
+    check("$script:V11ApplyMode -ne 'guard'" in health,
+          'platform_health never writes diagnostics during a guard tick')
+    check('$script:V11ApplyMode = $Mode' in read('lib/v11/apply.ps1'),
+          'the engine records the apply mode for hooks')
+    health_ps1 = read('lib/health.ps1')
+    for needle in ('$clock = [Diagnostics.Stopwatch]::StartNew()',
+                   'Get-RemainingMs', 'Get-HealthPorts', 'HEALTH_PROBE_WORKERS',
+                   'New-ProtectedDirectory'):
+        check(needle in health_ps1, 'health.ps1 enforces bounded per-member probing: ' + needle)
     materialize = function_body(hooks, 'platform_materialize')
     check("'-test'" in materialize, 'materialize proves the candidate with xray -test')
     base = function_body(hooks, 'platform_prepare_base')
@@ -1661,6 +1670,78 @@ def test_build_conventional_outbounds():
         shutil.rmtree(root, ignore_errors=True)
 
 
+
+def test_health_plan():
+    """health-plan.jq: per-member plan, thresholds, and relay closure config."""
+    jq = shutil.which('jq') or '/usr/bin/jq'
+    program = ROOT / 'lib' / 'jq' / 'health-plan.jq'
+    root = Path(tempfile.mkdtemp(dir='/tmp/opencode', prefix='win-health-plan-'))
+    try:
+        cfg = {
+            'inbounds': [{'tag': 'pm-health-socks', 'listen': '127.0.0.1',
+                          'port': 10810, 'protocol': 'socks',
+                          'settings': {'auth': 'noauth', 'udp': False}}],
+            'outbounds': [
+                {'tag': 'pm-auto-0', 'protocol': 'shadowsocks',
+                 'settings': {'servers': [{'address': '192.0.2.3', 'port': 443,
+                                           'method': 'aes-128-gcm', 'password': 'x'}]},
+                 'streamSettings': {'network': 'tcp',
+                                    'sockopt': {'dialerProxy': 'pm--hop-auto-0'}}},
+                {'tag': 'pm--hop-auto-0', 'protocol': 'trojan',
+                 'settings': {'servers': [{'address': '192.0.2.2', 'port': 443,
+                                           'password': 'x'}]},
+                 'streamSettings': {'network': 'tcp'}}],
+            'routing': {
+                'rules': [{'type': 'field', 'inboundTag': ['pm-health-socks'],
+                           'balancerTag': 'auto', 'ruleTag': 'pm:health'},
+                          {'type': 'field', 'network': 'tcp,udp',
+                           'balancerTag': 'auto', 'ruleTag': 'pm:default'}],
+                'balancers': [{'tag': 'auto', 'selector': ['pm-auto-0'],
+                               'fallbackTag': 'pm-auto-0',
+                               'strategy': {'type': 'leastPing'}}]}}
+        rules = {
+            'schema_version': 1,
+            'probe': {'latency_url': 'https://x/', 'download_url': 'https://x/',
+                      'download_bytes': 1, 'download_rounds': 1,
+                      'country_url': 'https://x/', 'protected_rounds': 1},
+            'pools': [], 'default_pool': {'name': 'auto', 'take': 4}}
+        spec = [{'tag': 'pm-auto-0', 'port': 18001, 'inbound': 'pm-health-probe-1'}]
+        cfg_p = root / 'config.json'
+        rules_p = root / 'rules.json'
+        spec_p = root / 'spec.json'
+        cfg_p.write_text(json.dumps(cfg, separators=(',', ':')) + '\n')
+        rules_p.write_text(json.dumps(rules, separators=(',', ':')) + '\n')
+        spec_p.write_text(json.dumps(spec, separators=(',', ':')) + '\n')
+        plan = subprocess.run([jq, '-ce', '--arg', 'committed', 'no',
+                               '--arg', 'secret', '',
+                               '--slurpfile', 'spec', str(rules_p),
+                               '--slurpfile', 'r', str(rules_p),
+                               '-f', str(program), str(cfg_p)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check(plan.returncode == 0, 'health-plan plan mode: ' + plan.stderr[-200:])
+        if plan.returncode == 0:
+            data = json.loads(plan.stdout)
+            check(data['auto']['required'] == 1, 'auto threshold for 1 member is 1')
+            check(data['auto']['members'] == ['pm-auto-0'], 'auto members listed')
+        probe = subprocess.run([jq, '-ce', '--arg', 'mode', 'probe',
+                                '--arg', 'secret', 'aa' * 24,
+                                '--arg', 'committed', 'no',
+                                '--slurpfile', 'spec', str(spec_p),
+                                '--slurpfile', 'r', str(rules_p),
+                                '-f', str(program), str(cfg_p)],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check(probe.returncode == 0, 'health-plan probe mode: ' + probe.stderr[-200:])
+        if probe.returncode == 0:
+            doc = json.loads(probe.stdout)
+            tags = [o.get('tag') for o in doc.get('outbounds', [])]
+            check('pm-auto-0' in tags and 'pm--hop-auto-0' in tags,
+                  'relay landing and hop both in probe: ' + str(tags))
+            check(any(r.get('outboundTag') == 'pm-auto-0'
+                      for r in doc.get('routing', {}).get('rules', [])),
+                  'probe inbound routes to the landing outbound')
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
 UNVERIFIED = [
     'PowerShell 5.1 parsing and execution of every .ps1 (no host on the build machine)',
     'Device-local measurement: probe xray.exe start-up, high-port ownership and curl metric parsing on a real host',
@@ -1696,7 +1777,7 @@ def main():
                  test_service_conflict_refusal,
                  test_no_old_protocol,
                  test_syntax_shape, test_manifests,
-                 test_build_conventional_outbounds):
+                 test_build_conventional_outbounds, test_health_plan):
         test()
     print()
     print('windows v1.1 structural tests: %d passed, %d failed' % (PASS, FAIL))

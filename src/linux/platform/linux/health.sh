@@ -16,15 +16,15 @@ umask 077
 
 case $# in
     0)
-        config=$XRAY_CONFIG
-        applied=$APPLIED_STATE
-        [ -f "$applied" ] && [ ! -L "$applied" ] || exit 125
-        port=$("$JQ_BIN" -ers 'select(length==1) | .[0] | select(.applied_version!=null)
-             | .health_port | select(type=="number" and floor==.)' "$applied" 2>/dev/null) || exit 125
-        rules=$(mktemp "$STATE_DIR/.health-rules.XXXXXXXX") || exit 125
-        trap 'rm -f -- "$rules"' 0
-        trap 'exit 125' HUP INT TERM
-        "$JQ_BIN" -ces 'select(length==1) | .[0].rules | objects' "$applied" > "$rules" 2>/dev/null || exit 125
+        active=$(tr -d '\r\n' < "$STATE_DIR/active" 2>/dev/null) || exit 125
+        case $active in ''|*[!A-Za-z0-9_-]*) exit 125 ;; esac
+        config=$STATE_DIR/generations/$active/config.json
+        rules=$STATE_DIR/generations/$active/rules.json
+        [ -f "$config" ] && [ ! -L "$config" ] || exit 125
+        [ -f "$rules" ] && [ ! -L "$rules" ] || exit 125
+        port=$("$JQ_BIN" -er '[.inbounds[] | select(.tag=="pm-health-socks")] | select(length==1) | .[0]
+             | select(.listen=="127.0.0.1" and .protocol=="socks" and .settings.auth=="noauth" and .settings.udp==false)
+             | .port | select(type=="number" and floor==. and .>=1 and .<=65535)' "$config" 2>/dev/null) || exit 125
         ;;
     3)
         config=$1
@@ -42,7 +42,13 @@ core=$PKG_ROOT/core/check-pools.sh
 valid_uint "$port" 1 65535 || exit 125
 JQ=$JQ_BIN
 CURL=$CURL_BIN
-export JQ CURL
+XRAY=$XRAY_BIN
+SS=$SS_BIN
+XRAY_LOCATION_ASSET=$XRAY_ASSET_DIR
+TMPDIR=${TMPDIR:-/tmp}
+HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-60}
+export JQ CURL XRAY SS XRAY_LOCATION_ASSET TMPDIR HEALTH_TIMEOUT
+export SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
 if [ "$#" -eq 3 ]; then
     exec "$TIMEOUT_BIN" -k 5s "$HEALTH_TIMEOUT" "$core" "$config" "$rules" "socks5h://127.0.0.1:$port"
 fi

@@ -19,12 +19,12 @@ sh install.sh --subscription-file /root/example/sub.url \
 
 | 归档名 | 解压目录 | 角色 | 安装在哪台机器 |
 | --- | --- | --- | --- |
-| `proxy-agent-linux-1.1.0.tar.gz` | `proxy-agent-linux-1.1.0/` | 设备包（agent） | Linux 设备 |
-| `proxy-agent-android-1.1.0.tar.gz` | `proxy-agent-android-1.1.0/` | 设备包（agent） | Android 设备 |
-| `proxy-agent-windows-1.1.0.zip` | `proxy-agent-windows-1.1.0/` | 设备包（agent） | Windows 设备 |
-| `proxy-distributor-1.1.0.tar.gz` | `proxy-distributor-1.1.0/` | 控制端 | 控制端主机 |
-| `proxy-relay-1.1.0.tar.gz` | `proxy-relay-1.1.0/` | 中转（relay） | 甲方自有的境外 VPS |
-| `proxy-egress-1.1.0.tar.gz` | `proxy-egress-1.1.0/` | 订阅出口（egress） | 控制端主机 |
+| `proxy-agent-linux-1.1.1.tar.gz` | `proxy-agent-linux-1.1.1/` | 设备包（agent） | Linux 设备 |
+| `proxy-agent-android-1.1.1.tar.gz` | `proxy-agent-android-1.1.1/` | 设备包（agent） | Android 设备 |
+| `proxy-agent-windows-1.1.1.zip` | `proxy-agent-windows-1.1.1/` | 设备包（agent） | Windows 设备 |
+| `proxy-distributor-1.1.1.tar.gz` | `proxy-distributor-1.1.1/` | 控制端 | 控制端主机 |
+| `proxy-relay-1.1.1.tar.gz` | `proxy-relay-1.1.1/` | 中转（relay） | 甲方自有的境外 VPS |
+| `proxy-egress-1.1.1.tar.gz` | `proxy-egress-1.1.1/` | 订阅出口（egress） | 控制端主机 |
 
 安装顺序固定：先装三个 agent 包，再装 `proxy-distributor`；`proxy-relay` 独立安装在中转 VPS 上，不参与控制端的发布顺序，只在需要第二跳时由控制端/第一跳引用。`proxy-egress` 同样独立安装，位置是控制端主机，不参与控制端的发布顺序；它读取已安装的控制端配置里的 `relay.profiles.<profile>`，因此通常放在控制端安装（或至少写好 `relay` 配置）之后，装完再把 `sources.egress` 指向它的回环端口；不用 egress 时控制端可以继续直连订阅。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
 
@@ -69,8 +69,8 @@ sh install.sh --subscription-file /root/example/sub.url \
 ## 3. 放置与校验
 
 ```sh
-tar -xf proxy-distributor-1.1.0.tar.gz
-cd proxy-distributor-1.1.0
+tar -xf proxy-distributor-1.1.1.tar.gz
+cd proxy-distributor-1.1.1
 sha256sum -c MANIFEST.sha256
 ```
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/release-1.1.0-brightgreen.svg" alt="Release">
+  <img src="https://img.shields.io/badge/release-1.1.1-brightgreen.svg" alt="Release">
   <img src="https://img.shields.io/badge/packages-6-informational.svg" alt="Packages">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Android%20%7C%20Windows-lightgrey.svg" alt="Platforms">
 </p>
@@ -71,8 +71,8 @@ One controller, one device agent and one subscription URL are enough for a full 
 Controller:
 
 ```sh
-tar -xzf proxy-distributor-1.1.0.tar.gz
-cd proxy-distributor-1.1.0
+tar -xzf proxy-distributor-1.1.1.tar.gz
+cd proxy-distributor-1.1.1
 sha256sum -c MANIFEST.sha256
 sh install.sh --subscription-file /root/example/sub.url \
   --device 'id=web1,platform=linux,host=10.0.0.5,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
@@ -81,8 +81,8 @@ sh install.sh --subscription-file /root/example/sub.url \
 Device (Linux example; fill in the configuration per `docs/INSTALL.md` first):
 
 ```sh
-tar -xzf proxy-agent-linux-1.1.0.tar.gz
-cd proxy-agent-linux-1.1.0
+tar -xzf proxy-agent-linux-1.1.1.tar.gz
+cd proxy-agent-linux-1.1.1
 sha256sum -c MANIFEST.sha256
 sh bin/install.sh --config config/package.conf.example --device web1 --prefix /opt/proxy-manager/agent
 ```
@@ -98,19 +98,23 @@ bin/pd-status --config /etc/proxy-manager/config.json
 credentials live only in the controller's private directory and never enter the repository or device
 packages.
 
+## Health checks
+
+All three device agents use the same per-member rule: each member is probed through its own loopback SOCKS inbound on one private temporary Xray instance, with relay hops included through `dialerProxy`; one member failure never fails its whole pool. Minimum available members start at `1→1, 2→1, 3→2, 4→2`: reaching the minimum passes, falling below it fails and rolls back, and a provably fail-closed empty pool reports degraded (`applied-degraded`). Concurrency is bounded by `HEALTH_PROBE_WORKERS` (default 2, 1..8), and the timeout budget covers prework, port selection, Xray start-up and probing. Output keeps `HEALTH/POOLS/PROTECTED/UNVERIFIED` and adds per-member `MEMBER` and per-pool `SITE` lines; device-side failure/degraded evidence is written to `state/diagnostics/health-last.log` (read-only guard ticks do not write it).
+
 ## Tests and verification
 
 Each package ships its own test suite:
 
-| Suite | Result (1.1.0) |
+| Suite | Result (1.1.1) |
 |---|---|
 | common | 1030 PASS |
-| linux | 434 PASS |
-| android (run with `V11_MKSH=` pointing at mksh) | 1182 PASS |
-| windows | 762 (768 in-package) structural assertions PASS, no PowerShell runtime |
-| distributor | ctl 88 / publish 210 / allow 23 / root 78 / cleanup 119 / relay 46 |
-| relay | 102 checks passed |
-| egress | 124 checks passed |
+| linux (full delivery tree with vendor) | 444/444 PASS; without vendor 435/436, sole environment item `install-replace-binaries/bin/vendor-present` |
+| android | 1176/1177 PASS (no mksh on this host; sole environment item `lock-shell-mksh/mksh/available`, all pass when mksh is present) |
+| windows | 775 structural assertions PASS, no PowerShell runtime |
+| distributor | ctl 88 / publish 210 / allow 23 / root 78 / cleanup 119 / relay 46 (source unchanged this round; existing numbers) |
+| relay | local fault-injection ok=99 fail=3 (host root/crontab/mount environment; source unchanged); in-package 102 checks unchanged |
+| egress | local fault-injection ok=120 fail=2 (host root/crontab/mount environment; source unchanged); in-package 124 checks unchanged |
 
 Built archives can be verified file by file: run `sha256sum -c SHA256SUMS` next to `SHA256SUMS`.
 **The Windows suite is a static structural test; real-machine verification is described in the

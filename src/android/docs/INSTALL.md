@@ -181,6 +181,14 @@ assemble，是手机整夜发热的可优化项）。门禁判据没有变：`--
 （apply/回滚/dedupe）仍然每次现探，因为那里的结论决定 `applied` 还是
 `applied-degraded`。`platform_healthy`（`status.sh` 一类的只读观察）保持现探、不写状态。
 
+健康探测本体由共享 `core/check-pools.sh` 执行：每个成员通过一次性隔离 Xray 的独立
+回环 SOCKS inbound 探测，不经过生产 balancer；relay 成员按 `dialerProxy` 把 hop
+一并纳入。阈值 `1→1、2→1、3→2、4→2`，单成员失败不影响其它成员，低于阈值返回 1
+并回滚；可证明的 fail-closed 空池返回 2 并提交 `applied-degraded`。并发 worker 受
+`HEALTH_PROBE_WORKERS`（默认 2，范围 1..8）限制，`HEALTH_TIMEOUT` 预算覆盖预处理、
+端口选择、Xray 启动与探测。事务探测失败/降级时，完整输出（含逐成员 `MEMBER` 与逐池
+`SITE` 行）保存在 `state/diagnostics/health-last.log`；guard 采样路径只读，不写该证据。
+
 ```sh
 # 降频键（都可省略，省略即用括号里的默认值）
 GUARD_MANAGED_EVERY=10   # 非门禁漂移诊断每 N 个 tick 一次（1 = 每 tick）

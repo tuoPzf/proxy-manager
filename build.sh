@@ -28,7 +28,7 @@ out=$here/out
 build=$here/.build
 vendor=$here/vendor
 # Single source of truth for the package version.
-VERSION=1.1.0
+VERSION=1.1.1
 version=$VERSION
 
 rm -rf "$build" "$out"

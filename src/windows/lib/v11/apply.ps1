@@ -1511,6 +1511,7 @@ function Invoke-V11Apply {
         [ValidateSet('apply', 'guard', 'reconcile', 'steps')][string]$Mode = 'apply'
     )
     $script:V11P = $Package
+    $script:V11ApplyMode = $Mode
     if ($Mode -eq 'steps') { [Console]::Out.WriteLine(($script:V11Steps -join ' ')); return 0 }
     $statePath = Join-Path $Package.State 'freeze'
     if ((Get-V11PathKind $statePath) -ne 'absent') {

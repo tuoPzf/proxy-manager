@@ -85,7 +85,7 @@ state\
 - `config.json` 的 sha256 仍等于 `meta.json`，且 ACL 只允许配置的系统身份；
 - 健康端口由该子进程 LISTEN；一次请求期间 `Get-NetTCPConnection -State Established -OwningProcess <child>` 能观测到归它所有的连接，请求前后服务 PID 与子进程 PID/创建时间不变。
 
-HTTP 204 属于 `platform_health`：它对该代自己的 `rules.json` 跑池计划，所以可证明的空池以 `applied-degraded` 提交，而不是回滚。
+`platform_health` 对该代自己的 `rules.json` 跑逐成员健康计划：每个成员经一次性隔离 Xray 的独立回环 SOCKS inbound 探测（relay 成员按 `dialerProxy` 带 hop），阈值 `1→1、2→1、3→2、4→2`，低于阈值返回 1 并回滚；可证明的 fail-closed 空池返回 2 并以 `applied-degraded` 提交。并发 worker 由 `HEALTH_PROBE_WORKERS` 控制（默认 2，1..8）；`health.ps1` 用单一 Stopwatch 把预处理、端口选择、Xray 启动、探测和清理放在同一 `TimeoutSeconds` 预算内。输出 `HEALTH/POOLS/PROTECTED/UNVERIFIED` 以及逐成员 `MEMBER`、逐池 `SITE` 行；非 guard 的失败/降级证据写入 `state\diagnostics\health-last.log`，成功时清理旧证据，guard tick 不写状态。`health.ps1` 退出码：0 健康、1 失败、2 降级、124 超时、125 前置条件不可用。
 
 ## 服务
 

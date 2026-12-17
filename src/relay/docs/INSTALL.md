@@ -28,8 +28,8 @@
 解包后进入目录，按需带入参：
 
 ```sh
-tar -xzf proxy-relay-1.1.0.tar.gz
-cd proxy-relay-1.1.0
+tar -xzf proxy-relay-1.1.1.tar.gz
+cd proxy-relay-1.1.1
 
 # 推荐：密钥放文件，避免出现在 shell 历史与进程参数里
 install -d -m 0700 /root/example

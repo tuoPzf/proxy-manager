@@ -1,4 +1,4 @@
-# Bill of materials — proxy-relay-1.1.0
+# Bill of materials — proxy-relay-1.1.1
 
 Generated at build time from `vendor/SOURCES.json`. Every file listed
 below is shipped inside this package; the full license texts are in

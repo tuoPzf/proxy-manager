@@ -72,9 +72,11 @@ guard 每个 tick 先处理 inbox：存在已提交 bundle（`bundle-*/bundle.js
 
 每个 tick 只抓一次规则面快照：门禁用的 `--check-owned` 抓取结果交给非门禁的
 `--check-managed` 复用；后者只是诊断，按 `GUARD_MANAGED_EVERY`（默认 10 个 tick）
-降频。健康探测也分频：本机存活证明每个 tick 都跑，外站 204 按
-`HEALTH_EXTERNAL_EVERY`（默认 300 秒，失败退避 60/120/300 秒）探测。细节见
-`docs/INSTALL.md` 的「每个 tick 的开销」。
+降频。健康探测也分频：本机存活证明每个 tick 都跑，外站探测按
+`HEALTH_EXTERNAL_EVERY`（默认 300 秒，失败退避 60/120/300 秒）执行。健康本体逐成员
+探测：每个成员经一次性隔离 Xray 的独立回环 SOCKS inbound 检查，阈值 `1→1、2→1、
+3→2、4→2`，并发 worker 默认 2（`HEALTH_PROBE_WORKERS`，1..8），事务失败/降级证据写入
+`state/diagnostics/health-last.log`。细节见 `docs/INSTALL.md` 的「每个 tick 的开销」。
 
 观察失败时 guard 再调 `core/apply-v11.sh --guard-repair`（同一把事务锁）：先验证 active
 代，只在验证失败时重启**同一代**；不改 `active`/`applied`、不写回执，没有 active 代、

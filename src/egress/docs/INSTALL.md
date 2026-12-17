@@ -28,8 +28,8 @@ proxy-distributor --socks5--> 127.0.0.1:<port> (proxy-egress)
 ## 2. 安装
 
 ```sh
-tar -xzf proxy-egress-1.1.0.tar.gz
-cd proxy-egress-1.1.0
+tar -xzf proxy-egress-1.1.1.tar.gz
+cd proxy-egress-1.1.1
 
 sh install.sh --profile <profile> \
   --controller-config /etc/proxy-manager/config.json \
@@ -304,7 +304,7 @@ printf 'backup verified: %s\n' "$bk"
 profile=relay            # 控制端配置里的 profile 名
 port=20808               # 升级前的监听端口
 agent=127.0.0.1:10808    # 升级前的 agent 出口
-ver=1.1.0                # 新包版本
+ver=1.1.1                # 新包版本
 
 # 停服务（备份核验通过后；此刻起本机出口不可用）
 systemctl stop proxy-egress.service

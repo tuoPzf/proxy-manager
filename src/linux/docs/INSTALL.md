@@ -16,12 +16,12 @@
 
 | 归档名 | 解压目录 | 角色 | 安装在哪台机器 |
 | --- | --- | --- | --- |
-| `proxy-agent-linux-1.1.0.tar.gz` | `proxy-agent-linux-1.1.0/` | 设备包（agent） | Linux 设备 |
-| `proxy-agent-android-1.1.0.tar.gz` | `proxy-agent-android-1.1.0/` | 设备包（agent） | Android 设备 |
-| `proxy-agent-windows-1.1.0.zip` | `proxy-agent-windows-1.1.0/` | 设备包（agent） | Windows 设备 |
-| `proxy-distributor-1.1.0.tar.gz` | `proxy-distributor-1.1.0/` | 控制端 | 控制端主机 |
-| `proxy-relay-1.1.0.tar.gz` | `proxy-relay-1.1.0/` | 中转（relay） | 甲方自有的境外 VPS |
-| `proxy-egress-1.1.0.tar.gz` | `proxy-egress-1.1.0/` | 订阅出口（egress） | 控制端主机 |
+| `proxy-agent-linux-1.1.1.tar.gz` | `proxy-agent-linux-1.1.1/` | 设备包（agent） | Linux 设备 |
+| `proxy-agent-android-1.1.1.tar.gz` | `proxy-agent-android-1.1.1/` | 设备包（agent） | Android 设备 |
+| `proxy-agent-windows-1.1.1.zip` | `proxy-agent-windows-1.1.1/` | 设备包（agent） | Windows 设备 |
+| `proxy-distributor-1.1.1.tar.gz` | `proxy-distributor-1.1.1/` | 控制端 | 控制端主机 |
+| `proxy-relay-1.1.1.tar.gz` | `proxy-relay-1.1.1/` | 中转（relay） | 甲方自有的境外 VPS |
+| `proxy-egress-1.1.1.tar.gz` | `proxy-egress-1.1.1/` | 订阅出口（egress） | 控制端主机 |
 
 安装顺序固定：先装三个 agent 包，最后装 `proxy-distributor`。`proxy-relay` 独立安装在中转 VPS 上，不参与控制端的发布顺序；`proxy-egress` 独立安装在控制端主机上，读取控制端的 `relay.profiles` 并提供订阅出口，同样不参与设备发布顺序。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
 
@@ -31,12 +31,12 @@
 
 | 包 | 归档 | 解压后安装占用 |
 | --- | --- | --- |
-| `proxy-agent-linux-1.1.0.tar.gz` | ≈49 MB | ≈145 MB（两个架构各一份静态二进制与 geo） |
-| `proxy-agent-android-1.1.0.tar.gz` | ≈20 MB | ≈66 MB |
-| `proxy-agent-windows-1.1.0.zip` | ≈30 MB | ≈85 MB |
-| `proxy-distributor-1.1.0.tar.gz` | ≈36 MB | ≈105 MB |
-| `proxy-relay-1.1.0.tar.gz` | ≈25 MB | ≈68 MB（两个架构各一份 Xray 与 geo） |
-| `proxy-egress-1.1.0.tar.gz` | ≈25 MB | ≈68 MB（同上） |
+| `proxy-agent-linux-1.1.1.tar.gz` | ≈49 MB | ≈145 MB（两个架构各一份静态二进制与 geo） |
+| `proxy-agent-android-1.1.1.tar.gz` | ≈20 MB | ≈66 MB |
+| `proxy-agent-windows-1.1.1.zip` | ≈30 MB | ≈85 MB |
+| `proxy-distributor-1.1.1.tar.gz` | ≈36 MB | ≈105 MB |
+| `proxy-relay-1.1.1.tar.gz` | ≈25 MB | ≈68 MB（两个架构各一份 Xray 与 geo） |
+| `proxy-egress-1.1.1.tar.gz` | ≈25 MB | ≈68 MB（同上） |
 
 ## 2. 前置条件
 
@@ -59,8 +59,8 @@
 把包解到目标 `PREFIX` 之外的任意目录，例如：
 
 ```
-tar -xzf proxy-agent-linux-1.1.0.tar.gz -C /root/example
-cd /root/example/proxy-agent-linux-1.1.0
+tar -xzf proxy-agent-linux-1.1.1.tar.gz -C /root/example
+cd /root/example/proxy-agent-linux-1.1.1
 ```
 
 bundle 自带校验：`MANIFEST.sha256` 列出每个 payload 文件的 sha256 与权限。`bin/install.sh` 校验全部条目，任何不一致都拒绝，manifest 未列出的 payload 文件同样拒绝。
@@ -136,7 +136,7 @@ systemctl is-active proxy-package.timer proxy-package.service
 
 控制端把 `snapshot.json`、`rules.json`、`devices.json`、`run.json` 以 `bundle-<snapshot>-<attempt>/` 提交到 `INBOX_DIR`（以 `bundle.json` 为提交标记）。timer 触发 `UNIT_PREFIX-apply.service`，它执行 `bin/apply.sh --published`；apply 每次最多领取一个已提交 bundle，校验全部输入与摘要、用 `core/build.jq` 生成候选、`xray run -test` 证明、切换 generation 并重启 Xray、做运行代证明与健康探测。
 
-每个 generation 目录除 `config.json`、`meta.json` 外还保存本次 bundle 的 `rules.json`（0400），健康探测用**本 generation** 的池计划判断结果：只有可证明的 fail-closed 空池才提交 `applied-degraded`；非空池无自有探测证据、探测不可达或应答不符都是失败并回滚。失败/降级时的池状态行保存在 `STATE_DIR/diagnostics/health-last.log` 作为证据（guard 的只读 tick 不写）。
+每个 generation 目录除 `config.json`、`meta.json` 外还保存本次 bundle 的 `rules.json`（0400），健康探测用**本 generation** 的池计划逐成员判断结果：每个启用池的成员通过一次性隔离 Xray 的独立回环 SOCKS inbound 探测，relay 成员按 `dialerProxy` 带上 hop。单成员失败不影响同池其它成员；阈值 `1→1、2→1、3→2、4→2`，可用成员数达到阈值即通过，低于阈值返回 1 并回滚；只有可证明的 fail-closed 空池才提交 `applied-degraded`。并发 worker 受 `HEALTH_PROBE_WORKERS`（默认 2，范围 1..8）限制，`HEALTH_TIMEOUT` 预算覆盖预处理、端口选择、Xray 启动与探测。输出中除 `HEALTH/POOLS/PROTECTED/UNVERIFIED` 外，逐成员有 `MEMBER <pool> <tag> status=... code=...`、逐池有 `SITE <name> mode=... path=... status=... available=N required=M`。失败/降级时的完整状态行保存在 `STATE_DIR/diagnostics/health-last.log` 作为证据（guard 的只读 tick 不写）。
 
 检查结果：
 

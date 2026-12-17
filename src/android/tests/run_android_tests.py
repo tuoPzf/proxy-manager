@@ -909,7 +909,7 @@ class Case:
         return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env=self.env(env_extra), text=True, timeout=120)
 
-    def make_source(self, version=2):
+    def make_source(self, version=2, pools=None):
         src = self.root / 'src'
         src.mkdir(exist_ok=True)
         snap_hash = '%012x' % version
@@ -942,7 +942,7 @@ class Case:
             'probe': {'latency_url': 'https://x/', 'download_url': 'https://x/',
                       'download_bytes': 1, 'download_rounds': 1,
                       'country_url': 'https://x/', 'protected_rounds': 1},
-            'pools': [], 'default_pool': {'name': 'auto', 'take': 4}},
+            'pools': list(pools or []), 'default_pool': {'name': 'auto', 'take': 4}},
             separators=(',', ':')) + '\n')
         self.snapshot_id = snapshot['snapshot_id']
         self.device_entry = {
@@ -2163,12 +2163,21 @@ def test_device_measurement(c):
 def test_health_degraded(c):
     r = c.install()
     c.check('degraded/install', r.returncode == 0, r.stderr[-300:])
-    src = c.make_source()
+    blocked = {
+        'name': 'claude', 'enabled': True,
+        'site': {'url': 'https://claude.example/', 'codes': [200]},
+        'take': 1, 'domains': ['domain:claude.example'], 'empty_policy': 'block'
+    }
+    src = c.make_source(pools=[blocked])
     c.publish(src)
-    r = c.apply(env_extra={'FAKE_CURL_CODE': '000'})
+    r = c.apply(env_extra={'FAKE_CURL_CODE': '204'})
     c.check('degraded/exit', r.returncode == 0, (r.stdout + r.stderr)[-500:])
     applied = json.loads((c.state / 'applied.json').read_text())
     c.check('degraded/result', applied.get('result') == 'applied-degraded', applied)
+    evidence = c.state / 'diagnostics' / 'health-last.log'
+    text = evidence.read_text() if evidence.exists() else ''
+    c.check('degraded/evidence', 'SITE claude mode=blocked' in text and
+            'status=empty' in text and 'MEMBER ' in text, text[-400:])
 
 
 def test_verify_failure(c):
@@ -4016,7 +4025,7 @@ def test_health_external_sampling(c):
     # schedule says: its verdict decides applied vs applied-degraded.
     _set_health_cache(c, next=99999999999, last='ok')
     h = c.hook_call('platform_health "$G"', env_extra={'FAKE_CURL_CODE': '000'})
-    c.check('hxs/transaction-fresh', h.returncode == 2, h.stdout)
+    c.check('hxs/transaction-fresh', h.returncode == 1, h.stdout)
     _set_health_cache(c, next=0, last='ok')
 
 

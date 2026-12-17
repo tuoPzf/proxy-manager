@@ -78,18 +78,26 @@ try:
     doc = json.load(open(cfg))
 except Exception:
     sys.exit(3)
+cfglog = os.environ.get('FAKE_XRAY_CONFIG_LOG')
+if cfglog:
+    try:
+        with open(cfglog, 'a') as fh:
+            fh.write(json.dumps(doc, separators=(',', ':')) + '\n')
+    except OSError:
+        pass
 if '-test' in args:
     sys.exit(0)
-port = None
+ports = []
 for inb in (doc.get('inbounds') or []):
-    if isinstance(inb, dict) and inb.get('tag') == 'pm-health-socks':
-        port = inb.get('port')
-sock = None
-if isinstance(port, int):
+    if isinstance(inb, dict) and isinstance(inb.get('port'), int):
+        ports.append(inb.get('port'))
+socks = []
+for port in ports:
     sock = socket.socket()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(('127.0.0.1', port))
     sock.listen(32)
+    socks.append(sock)
 ready = os.environ.get('FAKE_READY_FILE')
 if ready:
     try:
@@ -214,6 +222,15 @@ if [ -n "${FAKE_CURL_SITE_MATCH:-}" ] && [ -n "${FAKE_CURL_SITE_CODE:-}" ]; then
     case $url in
         *"$FAKE_CURL_SITE_MATCH"*) code=$FAKE_CURL_SITE_CODE ;;
     esac
+fi
+if [ -n "${FAKE_CURL_COUNT_FILE:-}" ]; then
+    n=0
+    [ -f "$FAKE_CURL_COUNT_FILE" ] && n=$(cat "$FAKE_CURL_COUNT_FILE" 2>/dev/null || echo 0)
+    case $n in ''|*[!0-9]*) n=0 ;; esac
+    printf '%s\n' "$((n + 1))" > "$FAKE_CURL_COUNT_FILE"
+    if [ -n "${FAKE_CURL_FAIL_FIRST:-}" ] && [ "$n" -lt "$FAKE_CURL_FAIL_FIRST" ]; then
+        code=500
+    fi
 fi
 printf '%s' "$code"
 exit 0
@@ -2185,6 +2202,119 @@ def test_target_path_safety(c):
     c.check('target/plain-kept', plain.read_text() == 'not a directory\n')
 
 
+
+def test_health_min_available(c):
+    """4 members require 2 available: one failure passes, three fail."""
+    def setup(name):
+        case = Case(name)
+        r = case.install()
+        case.check('minavail/install', r.returncode == 0, r.stderr[-300:])
+        src = case.make_source()
+        snap = json.loads((src / 'snapshot.json').read_text())
+        base = snap['nodes'][0]
+        nodes = []
+        rows = []
+        for i in range(1, 5):
+            node = json.loads(json.dumps(base))
+            node['tag'] = 'n%d' % i
+            node['outbound']['tag'] = 'n%d' % i
+            nodes.append(node)
+            rows.append({'tag': 'n%d' % i, 'eligible': True, 'rtt': 10.0 + i,
+                         'speed': 100.0, 'reliability': 1.0, 'country': 'DE',
+                         'sites': {}})
+        snap['nodes'] = nodes
+        (src / 'snapshot.json').write_text(json.dumps(snap, separators=(',', ':')) + '\n')
+        case.measurements.write_text(json.dumps(rows, separators=(',', ':')) + '\n')
+        case.publish(src)
+        return case
+
+    ok = setup('health-min-ok')
+    try:
+        cnt = ok.root / 'curl.count'
+        r = ok.apply(env_extra={'FAKE_CURL_COUNT_FILE': str(cnt),
+                                'FAKE_CURL_FAIL_FIRST': '2',
+                                'HEALTH_PROBE_WORKERS': '1'})
+        ok.check('minavail/pass-exit', r.returncode == 0, (r.stdout + r.stderr)[-500:])
+        ok.check('minavail/pass-count', int(cnt.read_text().strip()) == 4)
+    finally:
+        ok.teardown()
+
+    bad = setup('health-min-fail')
+    try:
+        cnt = bad.root / 'curl.count'
+        r = bad.apply(env_extra={'FAKE_CURL_COUNT_FILE': str(cnt),
+                                 'FAKE_CURL_FAIL_FIRST': '3',
+                                 'HEALTH_PROBE_WORKERS': '1'})
+        bad.check('minavail/fail-exit', r.returncode != 0, (r.stdout + r.stderr)[-500:])
+        bad.check('minavail/fail-no-applied', not (bad.state / 'applied.json').exists())
+    finally:
+        bad.teardown()
+
+
+def test_health_relay_chain(c):
+    """Per-member probe config carries the relay landing and its hop outbound."""
+    case = Case('health-relay')
+    try:
+        port = free_port()
+        cfg = {
+            'inbounds': [{'tag': 'pm-health-socks', 'listen': '127.0.0.1', 'port': port,
+                          'protocol': 'socks',
+                          'settings': {'auth': 'noauth', 'udp': False}}],
+            'outbounds': [
+                {'tag': 'pm-auto-0', 'protocol': 'shadowsocks',
+                 'settings': {'servers': [{'address': '192.0.2.3', 'port': 443,
+                                           'method': 'aes-128-gcm', 'password': 'x'}]},
+                 'streamSettings': {'network': 'tcp',
+                                    'sockopt': {'dialerProxy': 'pm--hop-auto-0'}}},
+                {'tag': 'pm--hop-auto-0', 'protocol': 'trojan',
+                 'settings': {'servers': [{'address': '192.0.2.2', 'port': 443,
+                                           'password': 'x'}]},
+                 'streamSettings': {'network': 'tcp'}},
+            ],
+            'routing': {
+                'rules': [{'type': 'field', 'inboundTag': ['pm-health-socks'],
+                           'balancerTag': 'auto', 'ruleTag': 'pm:health'}],
+                'balancers': [{'tag': 'auto', 'selector': ['pm-auto-0'],
+                               'fallbackTag': 'pm-auto-0',
+                               'strategy': {'type': 'leastPing'}}],
+            },
+        }
+        rules = {
+            'schema_version': 1,
+            'probe': {'latency_url': 'https://x/', 'download_url': 'https://x/',
+                      'download_bytes': 1, 'download_rounds': 1,
+                      'country_url': 'https://x/', 'protected_rounds': 1},
+            'pools': [], 'default_pool': {'name': 'auto', 'take': 4},
+        }
+        cfg_path = case.root / 'relay-config.json'
+        rules_path = case.root / 'rules.json'
+        cfg_path.write_text(json.dumps(cfg, separators=(',', ':')) + '\n')
+        rules_path.write_text(json.dumps(rules, separators=(',', ':')) + '\n')
+        log = case.root / 'xray-configs.log'
+        env = dict(os.environ)
+        env.update({'JQ': REAL_JQ, 'CURL': str(case.curl), 'XRAY': str(case.xray),
+                    'SS': str(case.ss), 'TMPDIR': str(case.tmp),
+                    'XRAY_LOCATION_ASSET': str(case.root),
+                    'SAMPLE_PORT_WINDOW_START': '18000',
+                    'SAMPLE_PORT_WINDOW_END': '30000',
+                    'HEALTH_TIMEOUT': '10', 'HEALTH_PROBE_WORKERS': '1',
+                    'FAKE_XRAY_CONFIG_LOG': str(log)})
+        r = subprocess.run(['sh', str(case.bundle / 'core' / 'check-pools.sh'),
+                            str(cfg_path), str(rules_path),
+                            'socks5h://127.0.0.1:%d' % port],
+                           capture_output=True, text=True, env=env, timeout=60)
+        case.check('relay/exit', r.returncode == 0, (r.stdout + r.stderr)[-400:])
+        lines = log.read_text().splitlines() if log.exists() else []
+        probe = json.loads(lines[-1]) if lines else {}
+        tags = [o.get('tag') for o in probe.get('outbounds', [])]
+        case.check('relay/landing-in-probe', 'pm-auto-0' in tags, str(tags))
+        case.check('relay/hop-in-probe', 'pm--hop-auto-0' in tags, str(tags))
+        case.check('relay/route-landing',
+                   any(x.get('outboundTag') == 'pm-auto-0'
+                       for x in probe.get('routing', {}).get('rules', [])), str(probe))
+    finally:
+        case.teardown()
+
 CASES = [
     ('contract-parity', test_contract_parity),
     ('install-apply-uninstall', test_install_apply_uninstall),
@@ -2232,6 +2362,8 @@ CASES = [
     ('health-populated-failure', test_health_populated_failure),
     ('health-unverified-failure', test_health_unverified_failure),
     ('health-filter-none', test_health_filter_none),
+    ('health-min-available', test_health_min_available),
+    ('health-relay-chain', test_health_relay_chain),
     ('install-replace-race', test_install_replace_race),
     ('upgrade-replace-race', test_upgrade_replace_race),
     ('build-conventional-outbounds', test_build_conventional_outbounds),

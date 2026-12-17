@@ -204,8 +204,9 @@ function Invoke-V11OwnedProbe {
         return $result
     }
     try {
-        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
+        $probeClock = [Diagnostics.Stopwatch]::StartNew()
+        $limitMs = [int][Math]::Max(0, $TimeoutSeconds * 1000)
+        while ($probeClock.ElapsedMilliseconds -lt $limitMs) {
             if (Test-V11OwnedEstablished -Port $Port -ProcessId $ChildPid) { $result.Owned = $true; break }
             if ($process.HasExited) { break }
             Start-Sleep -Milliseconds 20
@@ -215,10 +216,14 @@ function Invoke-V11OwnedProbe {
         if (-not $result.Owned -and (Test-V11OwnedEstablished -Port $Port -ProcessId $ChildPid)) {
             $result.Owned = $true
         }
-        $wait = [Math]::Max(1000, $TimeoutSeconds * 1000)
-        if (-not $process.WaitForExit($wait)) {
+        $wait = [int][Math]::Max(0, $limitMs - $probeClock.ElapsedMilliseconds)
+        if ($process.HasExited) {
+            # nothing left to wait for
+        } elseif ($wait -gt 0 -and $process.WaitForExit($wait)) {
+            # exited within the shared deadline
+        } else {
             try { $process.Kill() } catch { }
-            try { $null = $process.WaitForExit(5000) } catch { }
+            try { $null = $process.WaitForExit(1000) } catch { }
         }
         try { $result.Status = ([string]$process.StandardOutput.ReadToEnd()).Trim() } catch { }
         try { $null = $process.StandardError.ReadToEnd() } catch { }
@@ -1415,7 +1420,9 @@ function platform_verify {
 
 function platform_health {
     param([string]$GenerationDirectory)
+    $healthClock = [Diagnostics.Stopwatch]::StartNew()
     $package = Get-V11HookPackage
+    $totalMs = [int]$package.Apply.HealthTimeoutSeconds * 1000
     $config = Join-Path $GenerationDirectory 'config.json'
     $rules = Join-Path $GenerationDirectory 'rules.json'
     if (-not (Test-V11PlainFile $config)) { return 1 }
@@ -1426,21 +1433,50 @@ function platform_health {
     if ($port -le 0) { return 1 }
     if (-not (Test-V11OwnedListener -Port $port -ProcessId $proof.ChildPid)) { return 1 }
 
-    # Own the connection observation for this health pass as well: the pool
-    # plan runs in a child PowerShell, but the 204 still has to come through
-    # the child's own listener.
+    # Own the connection observation for this health pass as well, bounded so
+    # the child pool check still has time inside the same health budget.
+    $remainingMs = [int][Math]::Max(0, $totalMs - [int]$healthClock.ElapsedMilliseconds)
+    if ($remainingMs -le 0) { return 124 }
+    $ownedTimeout = [Math]::Max(1, [Math]::Min(8, [int][Math]::Floor($remainingMs / 1000)))
     $probe = Invoke-V11OwnedProbe -Package $package -Port $port -ChildPid $proof.ChildPid `
-        -TimeoutSeconds ([int]$package.Apply.HealthTimeoutSeconds)
+        -TimeoutSeconds $ownedTimeout
     if (-not $probe.Owned) { return 1 }
 
     if (-not (Test-V11PlainFile $package.HealthScript)) { return 1 }
+    $remainingMs = [int][Math]::Max(0, $totalMs - [int]$healthClock.ElapsedMilliseconds)
+    if ($remainingMs -le 0) { return 124 }
+    $remaining = [int][Math]::Max(1, [Math]::Floor($remainingMs / 1000))
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $package.HealthScript,
         '-Config', $config, '-Rules', $rules, '-HealthPort', [string]$port,
-        '-TimeoutSeconds', [string]$package.Apply.HealthTimeoutSeconds)
+        '-TimeoutSeconds', [string]$remaining)
     $result = Invoke-ProxyCommand -Exe $package.PowerShell -ArgumentList $arguments `
-        -TimeoutMilliseconds $package.Apply.HealthTimeoutMs
-    if ($result.Code -eq 0 -or $result.Code -eq 2) {
-        if ([string]$result.Output) { [Console]::Error.WriteLine([string]$result.Output) }
+        -TimeoutMilliseconds $remainingMs
+    if ([string]$result.Output) { [Console]::Error.WriteLine([string]$result.Output) }
+    if ($script:V11ApplyMode -ne 'guard') {
+        try {
+            $diag = Join-Path $package.State 'diagnostics'
+            $diagPath = Join-Path $diag 'health-last.log'
+            if ($result.Code -eq 0) {
+                if (Test-Path -LiteralPath $diagPath -PathType Leaf) {
+                    Remove-Item -LiteralPath $diagPath -Force -ErrorAction Stop
+                }
+            } else {
+                if (-not (Test-Path -LiteralPath $diag -PathType Container)) {
+                    if (Get-Command New-ProtectedDirectory -ErrorAction SilentlyContinue) {
+                        [void](New-ProtectedDirectory -Path $diag -Acl $package.Acl)
+                    } else {
+                        [void](New-Item -ItemType Directory -Path $diag -Force)
+                    }
+                }
+                $text = [string]$result.Output
+                if (-not $text) { $text = ('health exit ' + [string]$result.Code) }
+                if (Get-Command Write-V11TextAtomic -ErrorAction SilentlyContinue) {
+                    [void](Write-V11TextAtomic -Path $diagPath -Text $text -Acl $package.Acl)
+                } else {
+                    [IO.File]::WriteAllText($diagPath, ($text + "`n"), (New-Object Text.UTF8Encoding($false)))
+                }
+            }
+        } catch { }
     }
     return $result.Code
 }

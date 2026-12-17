@@ -28,7 +28,7 @@
   "files": [
     {
       "path": "VERSION",
-      "sha256": "1575e1af4a95f12f70b4ee6a6adce8160953d93ea17dc2611b90883ccc3ad3b8"
+      "sha256": "cc52f678848b814373757b460383bf61960e4943c203735adde0a350b3e50989"
     },
     {
       "path": "apply.ps1",
@@ -60,11 +60,11 @@
     },
     {
       "path": "docs/INSTALL.md",
-      "sha256": "15279323b68dd484d013997a5621cac7616d3581d164479ca8ee126b6f5c04d6"
+      "sha256": "b4e2899084993e7c77426f6869808e2f58622967fa756799c9774f251a50f1cb"
     },
     {
       "path": "docs/README.md",
-      "sha256": "8e452b83553e3ecd0177bddf289c31f5383078098d442a32022055a1797b4f36"
+      "sha256": "6ad5eb95b90e3880a6030c72ba9df81f80bb5b919b48508e11c369d297fffa29"
     },
     {
       "path": "docs/UPGRADE.md",
@@ -76,7 +76,7 @@
     },
     {
       "path": "lib/health.ps1",
-      "sha256": "85adb8b2cde7c7439d057fe7ad71c6e0534589f240cc03106e6b6f7b08783bad"
+      "sha256": "98888bd04914376eabbba4a45192c17ba9104edb980061ef9835509abed072e0"
     },
     {
       "path": "lib/paths.ps1",
@@ -88,7 +88,7 @@
     },
     {
       "path": "lib/jq/MANIFEST.sha256",
-      "sha256": "b476408ea851b8dab8cd15868941caeca13654ed4f972763f904c88b319467ad"
+      "sha256": "398a6e353923e6d7eff459b79acd75203e57fe37928358bffe728e7dd19c5ffd"
     },
     {
       "path": "lib/jq/build.jq",
@@ -100,7 +100,7 @@
     },
     {
       "path": "lib/jq/health-plan.jq",
-      "sha256": "983792d76a64a4dbea0e1d6bf39fb7df49bfe559ed82d3fc8d740d4417a16305"
+      "sha256": "31a42c81b83c7f97db3e03e2cf97154bc3732261a1cd342925409d5a0c954c84"
     },
     {
       "path": "lib/jq/health-port.jq",
@@ -144,7 +144,7 @@
     },
     {
       "path": "lib/v11/apply.ps1",
-      "sha256": "bbc7643b4de43266dcaefcbe5251ddcdbfe3cc9e9ec0d2be4d2b0bd4e3fd2a1f"
+      "sha256": "a33bcdbd10ccf0a9bcb7b2b20471990b29715ec36e834db513faf78c8055e755"
     },
     {
       "path": "lib/v11/digest.ps1",
@@ -168,7 +168,7 @@
     },
     {
       "path": "licenses/BOM.md",
-      "sha256": "15a6aad8cf83673af6bc2421f42a50334d212f89a358d45079a943f879886081"
+      "sha256": "7f1e27c0de651f8c913999e6289ba77644e7862164e0dc572abe18c1462025b2"
     },
     {
       "path": "licenses/LICENSE-WinSW-MIT.txt",
@@ -192,12 +192,12 @@
     },
     {
       "path": "platform/windows/v11-hooks.ps1",
-      "sha256": "8bffba1e991a88e32d6a3ecc62af9ca8d40d5870a115a1019fc9e370777d7f7e"
+      "sha256": "f6c72830d224bbd7b198ec0c87f8ec01f8010a7ef5266d62b28d74580b86fff5"
     },
     {
       "path": "tests/run_windows_v11_tests.py",
-      "sha256": "bda923a04a9923699f3227b477e191473188ab2aafec8bbfe4936a74c00bbefc"
+      "sha256": "cb9b0e8ab9e029cb6a3f2188a109eeb6a680b700ab84ea1570f639e20607cbf4"
     }
   ],
-  "version": "1.1.0"
+  "version": "1.1.1"
 }

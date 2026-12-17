@@ -1033,6 +1033,69 @@ _v11_health_cache_drop() {
     return 0
 }
 
+# Full per-member health check through the shared core health engine.
+# Runs the generation's own config/rules; never touches the live data plane.
+_v11_health_full() { # GEN_DIR
+    _hf_gen=$1
+    _hf_cfg=$(_v11_gen_config "$_hf_gen")
+    _hf_rules=$_hf_gen/rules.json
+    [ -f "$_hf_cfg" ] && [ ! -L "$_hf_cfg" ] || return 1
+    [ -f "$_hf_rules" ] && [ ! -L "$_hf_rules" ] || return 1
+    _hf_core=${V11_PKG_ROOT:-}/core/check-pools.sh
+    [ -n "${V11_PKG_ROOT:-}" ] && [ -f "$_hf_core" ] && [ ! -L "$_hf_core" ] || return 1
+    _hf_port=$(_v11_health_port "$_hf_gen") || return 1
+    _hf_jq=$(_v11_jq)
+    _hf_curl=${V11_CURL_BIN:-curl}
+    _hf_xray=${V11_XRAY_BIN:-xray}
+    _hf_ss=${V11_SS_BIN:-ss}
+    _hf_asset=${V11_XRAY_BIN%/*}
+    _hf_timeout=${V11_HEALTH_TIMEOUT:-30}
+    _hf_workers=${HEALTH_PROBE_WORKERS:-2}
+    _hf_tmp=${TMPDIR:-${V11_STATE_DIR:-/data/local/tmp}}
+    _hf_rc=0
+    _hf_ws=${SAMPLE_PORT_WINDOW_START:-18000}
+    _hf_we=${SAMPLE_PORT_WINDOW_END:-30000}
+    _hf_diag=
+    _hf_out=
+    if [ "${V11_HEALTH_SAMPLE:-}" != 1 ] && [ -n "${V11_STATE_DIR:-}" ] &&
+        [ -d "$V11_STATE_DIR/diagnostics" ] && [ ! -L "$V11_STATE_DIR/diagnostics" ]; then
+        _hf_diag=$V11_STATE_DIR/diagnostics
+        _hf_out=$(_v11_bb mktemp "$_hf_diag/.health.XXXXXXXX" 2>/dev/null) || _hf_out=
+    fi
+    if [ -n "$_hf_out" ]; then
+        TMPDIR=$_hf_tmp HEALTH_TIMEOUT=$_hf_timeout HEALTH_PROBE_WORKERS=$_hf_workers \
+            XRAY_LOCATION_ASSET=$_hf_asset \
+            SAMPLE_PORT_WINDOW_START=$_hf_ws SAMPLE_PORT_WINDOW_END=$_hf_we \
+            JQ=$_hf_jq CURL=$_hf_curl XRAY=$_hf_xray SS=$_hf_ss \
+            "${ANDROID_SH:-sh}" "$_hf_core" "$_hf_cfg" "$_hf_rules" \
+            "socks5h://127.0.0.1:$_hf_port" > "$_hf_out" 2>/dev/null || _hf_rc=$?
+        if [ "$_hf_rc" -eq 0 ]; then
+            _v11_bb rm -f -- "$_hf_out" "$_hf_diag/health-last.log" 2>/dev/null || :
+        else
+            _v11_bb chmod 600 -- "$_hf_out" 2>/dev/null || :
+            if _v11_bb mv -fT -- "$_hf_out" "$_hf_diag/health-last.log" 2>/dev/null; then
+                _v11_bb chmod 600 -- "$_hf_diag/health-last.log" 2>/dev/null || :
+                _v11_bb cat -- "$_hf_diag/health-last.log" >&2 2>/dev/null || :
+            else
+                _v11_bb rm -f -- "$_hf_out" 2>/dev/null || :
+            fi
+        fi
+    else
+        TMPDIR=$_hf_tmp HEALTH_TIMEOUT=$_hf_timeout HEALTH_PROBE_WORKERS=$_hf_workers \
+            XRAY_LOCATION_ASSET=$_hf_asset \
+            SAMPLE_PORT_WINDOW_START=$_hf_ws SAMPLE_PORT_WINDOW_END=$_hf_we \
+            JQ=$_hf_jq CURL=$_hf_curl XRAY=$_hf_xray SS=$_hf_ss \
+            "${ANDROID_SH:-sh}" "$_hf_core" "$_hf_cfg" "$_hf_rules" \
+            "socks5h://127.0.0.1:$_hf_port" >/dev/null 2>&1 || _hf_rc=$?
+    fi
+    return "$_hf_rc"
+}
+_v11_health_full_ok() { # GEN_DIR
+    _hfo_rc=0
+    _v11_health_full "$1" || _hfo_rc=$?
+    case $_hfo_rc in 0|2) return 0 ;; *) return 1 ;; esac
+}
+
 # 0 healthy, 2 degraded: the same two answers the 204 probe gave before, only
 # not computed on every tick.
 _v11_health_external() { # GEN_DIR PORT
@@ -1041,8 +1104,8 @@ _v11_health_external() { # GEN_DIR PORT
     _hx_every=${V11_HEALTH_EXTERNAL_EVERY:-300}
     case $_hx_every in ''|*[!0-9]*) _hx_every=300 ;; esac
     if [ "${V11_HEALTH_SAMPLE:-}" != 1 ]; then
-        _v11_probe_204 "$_hx_port" && return 0
-        return 2
+        _v11_health_full "$_hx_gen"
+        return $?
     fi
     _hx_now=$(_v11_bb date +%s 2>/dev/null) || _hx_now=
     case $_hx_now in ''|*[!0-9]*) _hx_now=0 ;; esac
@@ -1063,7 +1126,7 @@ _v11_health_external() { # GEN_DIR PORT
         [ "$_hx_c_last" = ok ] && return 0
         return 2
     fi
-    if _v11_probe_204 "$_hx_port"; then
+    if _v11_health_full_ok "$_hx_gen"; then
         _v11_health_cache_write "$_hx_gen" "$((_hx_now + _hx_every))" 0 ok
         return 0
     fi

@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/release-1.1.0-brightgreen.svg" alt="Release">
+  <img src="https://img.shields.io/badge/release-1.1.1-brightgreen.svg" alt="Release">
   <img src="https://img.shields.io/badge/packages-6-informational.svg" alt="Packages">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Android%20%7C%20Windows-lightgrey.svg" alt="Platforms">
 </p>
@@ -66,8 +66,8 @@ proxy-manager 把「订阅聚合 → 测速排名 → 快照构建 → 多端发
 控制端：
 
 ```sh
-tar -xzf proxy-distributor-1.1.0.tar.gz
-cd proxy-distributor-1.1.0
+tar -xzf proxy-distributor-1.1.1.tar.gz
+cd proxy-distributor-1.1.1
 sha256sum -c MANIFEST.sha256
 sh install.sh --subscription-file /root/example/sub.url \
   --device 'id=web1,platform=linux,host=10.0.0.5,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
@@ -76,8 +76,8 @@ sh install.sh --subscription-file /root/example/sub.url \
 设备端（Linux 示例，先按 `docs/INSTALL.md` 填好配置）：
 
 ```sh
-tar -xzf proxy-agent-linux-1.1.0.tar.gz
-cd proxy-agent-linux-1.1.0
+tar -xzf proxy-agent-linux-1.1.1.tar.gz
+cd proxy-agent-linux-1.1.1
 sha256sum -c MANIFEST.sha256
 sh bin/install.sh --config config/package.conf.example --device web1 --prefix /opt/proxy-manager/agent
 ```
@@ -107,19 +107,23 @@ systemctl list-timers proxy-distributor.timer --all
 验收口径、失败语义（一台设备掉线会让整轮记 failed，但不会让 timer 停摆）、中断与回滚边界，
 见 [docs/distributor-timer.md](docs/distributor-timer.md)。
 
+## 健康检查
+
+三个设备端使用同一套逐成员规则：每个成员通过一次性隔离 Xray 的独立回环 SOCKS inbound 探测，relay 成员按 `dialerProxy` 把 hop 一并纳入；单成员失败不影响同池其它成员。最低可用成员数初始为 `1→1、2→1、3→2、4→2`，达到阈值即通过，低于阈值返回失败并回滚；可证明的 fail-closed 空池统一返回降级（`applied-degraded`）。并发 worker 默认 2（`HEALTH_PROBE_WORKERS`，范围 1..8），超时预算覆盖预处理、端口选择、Xray 启动与探测。输出保留 `HEALTH/POOLS/PROTECTED/UNVERIFIED`，并增加逐成员 `MEMBER` 与逐池 `SITE` 行；设备端失败/降级证据写入各自 `state/diagnostics/health-last.log`（guard 只读 tick 不写）。
+
 ## 测试与验证
 
 各包自带测试，按包运行：
 
-| 套件 | 结果（1.1.0） |
+| 套件 | 结果（1.1.1） |
 |---|---|
 | common | 1030 PASS |
-| linux | 434 PASS |
-| android（`V11_MKSH=` 指定 mksh） | 1182 PASS |
-| windows | 762（包内 768）条结构断言 PASS，无 PowerShell 运行时 |
-| distributor | ctl 88 / publish 210 / allow 23 / root 78 / cleanup 119 / relay 46 |
-| relay | 102 项通过 |
-| egress | 124 项通过 |
+| linux（含 vendor 的完整交付树） | 444/444 PASS；无 vendor 树 435/436，唯一环境项 `install-replace-binaries/bin/vendor-present` |
+| android | 1176/1177 PASS（本机无 mksh，唯一环境项 `lock-shell-mksh/mksh/available`；有 mksh 时可全过） |
+| windows | 775 条结构断言 PASS，无 PowerShell 运行时 |
+| distributor | ctl 88 / publish 210 / allow 23 / root 78 / cleanup 119 / relay 46（本轮未改源码，沿用既有数字） |
+| relay | fault-injection 本机 ok=99 fail=3（root/crontab/挂载环境相关，源码未改）；包内 102 项沿用 |
+| egress | fault-injection 本机 ok=120 fail=2（root/crontab/挂载环境相关，源码未改）；包内 124 项沿用 |
 
 构建产物还可做逐文件校验：在与 `SHA256SUMS` 同目录执行 `sha256sum -c SHA256SUMS`。
 **Windows 测试套件为静态结构测试，真机验证见 [交付说明](docs/DELIVERY-v1.1.md)。**
