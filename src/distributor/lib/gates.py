@@ -9,7 +9,6 @@ import fcntl
 import os
 import stat
 import subprocess
-import sys
 
 
 class GateError(Exception):
@@ -48,15 +47,6 @@ def release_lock(fd):
         os.close(fd)
     except OSError:
         pass
-
-
-def require_engine(config):
-    """Every configured engine asset must exist before a build is attempted."""
-    for key in ('engine.validate', 'engine.sample', 'engine.score', 'engine.jq_lib'):
-        path = config.engine_path(key)
-        if not path.exists():
-            raise GateError('missing-engine-asset: %s' % key)
-    return True
 
 
 def validate_document(config, kind, path):
@@ -112,7 +102,3 @@ def safe_output_dir(path):
     finally:
         os.close(directory)
     return target
-
-
-def fail(message):
-    print('distributor: %s' % message, file=sys.stderr)

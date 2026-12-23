@@ -1543,7 +1543,7 @@ RUNNER
         no 'install ok' "rc=$(case_rc install-ok) $(head -n 4 "$fb/cases/install-ok/result/err" | tr '\n' '|')"
     fi
     if [ "$(cat "$fb/cases/install-ok/result/status.rc" 2>/dev/null)" -eq 3 ] &&
-        grep -qx 'version:  1\.1\.0' "$fb/cases/install-ok/result/status.out" &&
+        grep -qx 'version:  1\.2\.1' "$fb/cases/install-ok/result/status.out" &&
         grep -q 'profile:  relay (controller config readable, profile present)' \
             "$fb/cases/install-ok/result/status.out"; then
         pass 'status.sh reports the version, the profile and exit 3 while inactive'
@@ -1710,7 +1710,7 @@ RUNNER
     INSTALL_ARGS=--dry-run; export INSTALL_ARGS
     new_case dry-run; run_case dry-run
     if [ "$(case_rc dry-run)" -eq 0 ] &&
-        grep -q 'dry run: proxy-egress 1.1.0 would be installed' \
+        grep -q 'dry run: proxy-egress 1.2.1 would be installed' \
             "$fb/cases/dry-run/result/out" &&
         grep -q '"password": "<redacted>"' "$fb/cases/dry-run/result/out" &&
         tree_absent dry-run /opt/proxy-egress &&

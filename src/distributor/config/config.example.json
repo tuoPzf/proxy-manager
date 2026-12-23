@@ -20,7 +20,7 @@
   },
   "controller": {
     "parallel": 3,
-    "wait_apply": 3600,
+    "wait_apply": 4200,
     "receipt_poll_min": 1,
     "receipt_poll_max": 8,
     "receipt_poll_jitter": 0.25,
@@ -82,6 +82,6 @@
   "snapshot": {
     "batch_size": 30,
     "parallel": 4,
-    "max_selected": 128
+    "max_selected": 256
   }
 }

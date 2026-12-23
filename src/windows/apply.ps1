@@ -3,18 +3,21 @@
 #   apply.ps1 [-Guard] [-ReconcileOnly] [-Steps]
 #
 # The work is lib/v11/apply.ps1: one exclusive lock over state\apply.lock,
-# reconcile -> claim -> verify -> dedupe -> measure -> generation -> pending ->
-# activate -> restart -> verify -> health -> commit, with receipts, rollback and
-# freeze.
+# reconcile -> claim -> verify -> dedupe -> measure (comparison) -> generation ->
+# pending -> activate -> restart -> verify-run -> commit, with receipts,
+# rollback and freeze. There is no network-quality hook: the device compares
+# candidate and current paths before a switch; a running generation is proved
+# by process, file and listener ownership only.
 # This script only resolves the package, checks the installed device identity,
 # takes the lock and maps the engine's result to an exit code.
 #
-# -Guard          read-only health tick (no state write, no repair, no claim);
-#                 the supervisor runs it on its health interval.
+# -Guard          read-only run-generation proof tick (no state write, no
+#                 repair, no claim); the supervisor runs it on its interval.
 # -ReconcileOnly  settle pending/claimed and check the global invariants.
 # -Steps          print the engine's step list and exit (diagnostics).
 #
-# Exit codes: 0 applied/applied-degraded/skipped/idle/guard-ok,
+# Exit codes: 0 applied/skipped/idle/guard-ok (a legacy applied-degraded
+#             record reconciles on the same 0 path),
 #             1 failed, 2 usage/invalid state, 10 frozen or refused by
 #             reconcile, 75 lock busy, 76 lock unavailable or state missing,
 #             78 state/receipt write failed, or an attempt's transaction was

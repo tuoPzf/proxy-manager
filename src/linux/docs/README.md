@@ -1,6 +1,6 @@
 # proxy-agent-linux 设备端包
 
-一台 Linux 主机上的代理控制面包：收件箱（inbox）驱动的 apply 事务、健康守护、渲染出的 systemd unit 与一个 logrotate 片段。所有路径、unit 名称和数值上限都来自 `config/package.conf`；代码中不含任何部署路径。
+一台 Linux 主机上的代理控制面包：收件箱（inbox）驱动的 apply 事务、运行代守护、渲染出的 systemd unit 与一个 logrotate 片段。所有路径、unit 名称和数值上限都来自 `config/package.conf`；代码中不含任何部署路径。
 
 ## 目录
 
@@ -8,23 +8,24 @@
 VERSION                    已安装的包版本
 MANIFEST.sha256            payload 每个文件的 sha256、权限与相对路径
 bin/install.sh             校验 bundle、发布代码、渲染 unit、daemon-reload
-bin/upgrade.sh             只替换代码，带 manifest.before/after 与回滚
+bin/upgrade.sh             用新包替换包文件、删除不再交付的旧包文件，带 manifest.before/after 与回滚
 bin/uninstall.sh           按 install_id+owner+inode+sha 校验后删除受管文件，保留操作者数据
 bin/status.sh              key=value 或 --json 状态输出
 bin/apply.sh               core/apply-v11.sh 的入口（供 apply unit 调用）
 lib/common.sh              文件、权限、manifest 与发布辅助函数
 lib/paths.sh               package.conf 解析、校验、派生与 unit 渲染
 lib/json.sh                status 使用的 jq 读取函数
-core/apply-v11.sh              一次 inbox bundle 的事务化 apply
+contract/                  v1.1 契约（与 common 逐字节一致）
+core/apply-v11.sh          一次 inbox bundle 的事务化 apply
 core/sample.sh             apply 使用的探针调度
-core/check-pools.sh        针对已生效配置的健康探测
 core/validate.sh           devices/rules/snapshot 的 schema 校验器
 core/*.jq                  校验、规范 JSON、评分与配置构建（池可设 filter:none，跳过站点探测直接取 auto 排名）
 schema/                    devices、rules 与 snapshot 的 JSON Schema
-platform/linux/            guard、健康与 reload 钩子、三个 unit 模板与 Xray geo drop-in 模板
+platform/linux/            guard、事务钩子、三个 unit 模板与 Xray geo drop-in 模板
 config/package.conf.example      操作者配置模板
 config/package.conf.schema.json  lib/paths.sh 强制的键集合
 docs/                      本文件、INSTALL.md 与 UPGRADE.md
+tests/                     离线回归测试驱动
 vendor/linux/{amd64,arm64}/ 静态 xray、jq、curl 与 geoip.dat、geosite.dat
 licenses/                   Xray/jq/curl/WinSW 许可证全文与 BOM.md（版本、来源 URL、sha256）
 ```
@@ -55,12 +56,10 @@ licenses/                   Xray/jq/curl/WinSW 许可证全文与 BOM.md（版�
 | `UNIT_PREFIX` | 名称 | 本包自有的三个 unit 的前缀 |
 | `PLATFORM` | 名称 | `PREFIX/platform/` 下的适配器目录 |
 | `GUARD_TICK` | 整数 1..86400 | 守护间隔（秒），同时渲染进 guard unit |
-| `HEALTH_TIMEOUT` | 整数 1..3600 | 探测超时（秒） |
-| `APPLY_SETTLE_SECONDS` | 整数 0..600 | 安装候选配置到探测之间的等待（秒） |
 | `SAMPLE_PORT_WINDOW_START` | 整数 | 探针端口窗口起始（含） |
 | `SAMPLE_PORT_WINDOW_END` | 整数 | 探针端口窗口结束（不含） |
 
-没有 `HEALTH_PORT` 键：健康端口是设备属性（`devices.json` 中的 `health_port`），出现在内建的 `pm-health-socks` 入站里。`core/apply-v11.sh` 从设备条目读取它，`check-pools.sh` 从入站读取它。
+没有 `HEALTH_PORT` 键：保留监听端口是设备属性（`devices.json` 中的 `health_port`），出现在内建的 `pm-health-socks` 入站里。`core/apply-v11.sh` 从设备条目读取它；它是运行代归属证明的一部分，不再触发网络探测。
 
 `config/package.conf.schema.json` 记录同一组键。`bin/install.sh` 会比较两份列表，两者不一致时拒绝安装，因此 schema 不会与解析器脱节。
 
@@ -68,7 +67,7 @@ licenses/                   Xray/jq/curl/WinSW 许可证全文与 BOM.md（版�
 
 `platform/linux/units/*.in` 是模板。安装器按配置值把它们渲染为：
 
-- `UNIT_PREFIX.service` — 健康守护（`--tick GUARD_TICK`）
+- `UNIT_PREFIX.service` — 运行代守护（`--tick GUARD_TICK`）
 - `UNIT_PREFIX-apply.service` — 对已发布 inbox bundle 执行一次性 apply
 - `UNIT_PREFIX.timer` — 每分钟触发 apply，领取 inbox 中带 bundle.json 的已提交 bundle
 
@@ -88,10 +87,8 @@ Environment="XRAY_LOCATION_ASSET=/opt/proxy-manager/share/xray"
 ## 运行职责
 
 - `core/apply-v11.sh` 是运行期 Xray 配置与 `state/applied.json` 的唯一写入方。`state/pending.json` 存在时它拒绝运行；事务失败时要么恢复上一份可用字节，要么留下明确的未确认状态。
-- `platform/linux/guard.sh` 探测健康，每次失败 reload 一次 Xray；它持有与 apply 相同的 `state/apply.lock` 记录，两者不会重叠。
-- `platform/linux/reload.sh` 对 `XRAY_UNIT` 执行 `systemctl try-restart`，随后确认 unit 处于 active。
-- `platform/linux/health.sh` 只读：退出码 0 健康、2 降级（按设计 fail-closed）、1 失败、124 超时、125 前置条件不可用。
-- `core/check-pools.sh` 逐成员探测：每个池成员通过一次性隔离 Xray 的独立回环 SOCKS inbound 探测，不经过生产 balancer；relay 成员按 `dialerProxy` 把 hop 一并纳入。阈值 `1→1、2→1、3→2、4→2`，低于阈值返回 1 并回滚；可证明的 fail-closed 空池返回 2。并发 worker 受 `HEALTH_PROBE_WORKERS`（默认 2，范围 1..8）限制，`HEALTH_TIMEOUT` 预算覆盖预处理、端口选择、Xray 启动与探测。输出保留 `HEALTH/POOLS/PROTECTED/UNVERIFIED` 并逐成员输出 `MEMBER`、逐池输出 `SITE`；失败/降级证据写入 `STATE_DIR/diagnostics/health-last.log`。
+- `platform/linux/guard.sh` 做只读的运行代证明（`platform_verify`：MainPID、starttime、argv、配置摘要与监听归属）；锁忙时跳过，不重启、不写状态。
+- `core/apply-v11.sh` 在切换前做同轮比分：候选路径与在用池成员在同一轮测量、去重后按池等权汇总，只有候选严格高分才切换，平分保留并写入 `skipped`/`score-not-higher` 回执。网络质量不再否决运行进程。
 
 ## 退出码
 

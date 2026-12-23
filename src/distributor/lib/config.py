@@ -215,12 +215,6 @@ def load(path=None, schema_path=None, require_schema=True):
     return Config(document, path)
 
 
-def load_with_schema(path, schema_path):
-    document = read_document(path)
-    validate_against(document, load_schema(schema_path))
-    return Config(document, path)
-
-
 def load_example():
     """The shipped example document, validated like a real configuration."""
     document = read_document(example_path())

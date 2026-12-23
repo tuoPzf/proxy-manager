@@ -18,13 +18,12 @@ import stat
 import subprocess
 import tempfile
 from collections import Counter
-from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import egress as egress_module
 import import_nodes as importer
 
-MAX_ENTRIES = 128
+MAX_ENTRIES = 256
 
 
 def _require(condition, reason):
@@ -228,20 +227,3 @@ def _write_report(path, report):
     except (OSError, ValueError, TypeError):
         raise importer.Rejected('report-write-failed') from None
 
-
-def stage_source(url_file, output_report, allow_stricter_tls=False):
-    """Fetch, parse and atomically stage a report; failures preserve the old one.
-
-    Returns a non-secret summary. The private report contains nodes and hashes;
-    the caller is responsible for quality thresholds and last-good promotion.
-    """
-    raw = fetch_source(url_file)
-    report = parse(raw, allow_stricter_tls=allow_stricter_tls)
-    _require(bool(report['nodes']), 'no-usable-nodes')
-    report['source_sha256'] = hashlib.sha256(raw.encode('utf-8')).hexdigest()
-    report['nodes_sha256'] = hashlib.sha256(json.dumps(
-        report['nodes'], sort_keys=True, ensure_ascii=False, separators=(',', ':')
-    ).encode('utf-8')).hexdigest()
-    report['fetched_at'] = datetime.now(timezone.utc).isoformat()
-    _write_report(output_report, report)
-    return {key: value for key, value in report.items() if key != 'nodes'}

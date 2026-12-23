@@ -11,18 +11,19 @@
 #
 # Platform hooks (sourced from PM_PLATFORM_HOOKS / --hooks):
 #   platform_measure WORK OUT
-#                           optional. Ranks this snapshot's nodes *on this
-#                           device* and writes the ranked measurement array to
-#                           OUT. The pools are built from that file, never from
-#                           the controller's run.json. A failure (missing tool,
-#                           unmeasurable node set, unwritable output) is a
-#                           pre-switch failure: failed/measure-failed + barrier,
-#                           the running service is untouched.
+#                           optional. Measures the private joint plan in WORK
+#                           (candidate paths plus the active generation's own
+#                           pool members) on this device and writes the raw
+#                           measurement array to OUT. A failure (missing tool,
+#                           incomplete sample, unwritable output) is a pre-switch
+#                           failure: failed/measure-failed + barrier, the
+#                           running service is untouched.
 #   platform_materialize WORK BASE PARAMS OUT
 #                           optional; writes the run config. WORK is the
-#                           verified bundle copy. The ranked array is exported
-#                           as V11_MEASUREMENTS and is the measurement input;
-#                           run.json is delivery metadata and is not read.
+#                           verified bundle copy. The comparison's selected
+#                           measurements are exported as V11_MEASUREMENTS and
+#                           are the build input; run.json is delivery metadata
+#                           and is not read.
 #   platform_restart GEN_DIR               0 on success; 3 refused before the
 #                                          running generation was touched (no
 #                                          process signalled, nothing started:
@@ -33,14 +34,13 @@
 #                                          after the old process was signalled,
 #                                          so the engine rolls back.
 #   platform_verify  GEN_DIR               0 = run generation proven
-#   platform_health  GEN_DIR               0 ok, 2 degraded, other = failure
 #   platform_stop    GEN_DIR               0 = service stopped, exit confirmed
 #   platform_guard   GEN_DIR               optional; in-lock repair hook run on
 #                                          every guard tick. Called with the
 #                                          transaction lock held, after the
-#                                          health probe; its result never
-#                                          changes the guard exit code, and
-#                                          lock-free observers never run it.
+#                                          run-generation proof; its result
+#                                          never changes the guard exit code,
+#                                          and lock-free observers never run it.
 #
 # Guard repair (``--guard-repair``): a second, in-lock path a guard tick uses
 # when its read-only observation failed. It reads the active generation, proves
@@ -54,7 +54,7 @@
 # a divergent record would bury the only evidence of what went wrong.
 # A frozen device, a pending/claim scene or an undecidable applied record is
 # left untouched; a repair that still fails leaves an attention key and exits
-# non-zero. Exit codes: 0 healthy/repaired/not applicable, 1 repair failed,
+# non-zero. Exit codes: 0 proven/repaired/not applicable, 1 repair failed,
 # 10 frozen, 75 busy, 76 lock unproven.
 #
 # Commit point: the transaction is committed once applied.json
@@ -113,7 +113,7 @@
 # (read-only mount, ENOSPC) - see src/common/tests/run_tests.py.
 # Step names are fixed and listed by --steps.
 #
-# Exit codes: 0 applied/applied-degraded/skipped/idle
+# Exit codes: 0 applied/skipped/idle (legacy applied-degraded accepted)
 #             1 failed (see the receipt)
 #             2 usage
 #             10 frozen / refused by reconcile
@@ -127,7 +127,7 @@ LC_ALL=C
 export LC_ALL
 
 PM_STEPS='lock reconcile claim work verify dedupe measure generation pending
-activate restart verify-run health commit receipt log installed cleanup'
+activate restart verify-run commit receipt log installed cleanup'
 
 usage() {
     cat >&2 <<'EOF'
@@ -160,6 +160,7 @@ done
 if ! pm_lock_shell_init "$@"; then printf "apply-v11: lock-shell\n" >&2; exit 76; fi
 
 ST= INBOX= DEVICE= PLATFORM= ENGINE= BASE= PARAMS= HOOKS= MODE=apply
+BUNDLE_DIGEST= LOCAL_DIGEST= DECLARED_BUNDLE_DIGEST=
 while [ "$#" -ne 0 ]; do
     case $1 in
         --steps) MODE=steps; shift; continue ;;
@@ -234,6 +235,22 @@ pm_freeze() { # STATE REASON
 pm_get() { # FILE FILTER
     _pg=$("$JQ_BIN" -er "$2" "$1" 2>/dev/null) && { printf '%s\n' "$_pg"; return 0; }
     return 1
+}
+
+# The manifest's declared digest, used only as identity evidence on a failed
+# invalid-bundle receipt. It is returned only after bundle.json is a plain file
+# whose attempt/device/snapshot name this claim and whose digest is well formed.
+pm_declared_bundle_digest() { # DIR
+    _dbd_dir=$1
+    [ -f "$_dbd_dir/bundle.json" ] && [ ! -L "$_dbd_dir/bundle.json" ] || return 1
+    _dbd=$(pm_get "$_dbd_dir/bundle.json" '.bundle_digest' 2>/dev/null) || return 1
+    case $_dbd in sha256:*) ;; *) return 1 ;; esac
+    case ${_dbd#sha256:} in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#_dbd}" -eq 71 ] || return 1
+    [ "$(pm_get "$_dbd_dir/bundle.json" '.attempt_id' 2>/dev/null || :)" = "${CLAIM_ATTEMPT:-}" ] || return 1
+    [ "$(pm_get "$_dbd_dir/bundle.json" '.device_id' 2>/dev/null || :)" = "$DEVICE" ] || return 1
+    [ "$(pm_get "$_dbd_dir/bundle.json" '.snapshot_id' 2>/dev/null || :)" = "${CLAIM_SNAPSHOT:-}" ] || return 1
+    printf '%s\n' "$_dbd"
 }
 
 # Read the immutable identity of a claimed bundle directory: the snapshot id and
@@ -532,7 +549,7 @@ pm_load_hooks() { # FILE
     [ -r "$1" ] || die missing-platform-hooks
     # shellcheck disable=SC1090
     . "$1" || die platform-hooks-load
-    for _ph in platform_restart platform_verify platform_health platform_stop; do
+    for _ph in platform_restart platform_verify platform_stop; do
         command -v "$_ph" >/dev/null 2>&1 || die "missing-hook:$_ph"
     done
     return 0
@@ -543,8 +560,20 @@ pm_load_hooks() { # FILE
 # it validates and describes exactly the terminal state being recorded.
 # A conflict is never a success: a mismatch freezes and keeps the scene, a real
 # write failure is fatal for the caller, which must keep the scene too.
-pm_receipt_at() { # ATTEMPT SNAPSHOT RESULT ERROR GEN BUNDLE LOCAL STAGE
-    pm_receipt_write "$ST" "$1" "$2" "$DEVICE" "$3" "$4" "$5" "$6" "$7" "${8:-}"
+pm_receipt_at() { # ATTEMPT SNAPSHOT RESULT ERROR GEN BUNDLE LOCAL STAGE DECLARED
+    PM_RECEIPT_COMPARISON=null
+    if [ -f "$ST/work-$1/comparison.json" ] && [ ! -L "$ST/work-$1/comparison.json" ]; then
+        PM_RECEIPT_COMPARISON=$(cat "$ST/work-$1/comparison.json") || return 1
+    fi
+    export PM_RECEIPT_COMPARISON
+    # The historical callers pass a non-digest ninth word (pending/claimed) that
+    # the receipt contract never accepted; only a well-formed digest is evidence.
+    _pra_declared=${9:-}
+    case $_pra_declared in
+        sha256:*) pm_receipt_sha_ok "$_pra_declared" || _pra_declared= ;;
+        *) _pra_declared= ;;
+    esac
+    pm_receipt_write "$ST" "$1" "$2" "$DEVICE" "$3" "$4" "$5" "$6" "$7" "${8:-}" "$_pra_declared"
     _pra_rc=$?
     case $_pra_rc in
         0) return 0 ;;
@@ -714,16 +743,7 @@ pm_resolve_running() { # ATTEMPT GEN_OLD GEN_NEW SNAPSHOT VERSION BUNDLE LOCAL
     fi
     if [ "$_rr_restart" -eq 0 ] &&
        pm_run_hook platform_verify "$_rr_dir" >/dev/null 2>&1; then
-        _rr_health=0
-        pm_run_hook platform_health "$_rr_dir" >/dev/null 2>&1 || _rr_health=$?
-        case $_rr_health in
-            0) _rr_result=applied ;;
-            2) _rr_result=applied-degraded ;;
-            *)
-                pm_freeze "$ST" pending-health-failed
-                return 10
-                ;;
-        esac
+        _rr_result=applied
         pm_write_applied "$_rr_new" "$_rr_attempt" "$_rr_snapshot" "$_rr_version" \
             "$_rr_bundle" "$_rr_local" "$_rr_result" || { pm_freeze "$ST" applied-write; return 10; }
         if ! pm_installed_exists; then
@@ -1509,6 +1529,7 @@ pm_verify_work() { # DIR -> 0 ok, 1 bad
         [ -f "$_vw_dir/$_vw_name" ] && [ ! -L "$_vw_dir/$_vw_name" ] || return 1
     done
     [ -f "$_vw_dir/bundle.json" ] && [ ! -L "$_vw_dir/bundle.json" ] || return 1
+    DECLARED_BUNDLE_DIGEST=$(pm_declared_bundle_digest "$_vw_dir" 2>/dev/null || :)
     pm_step verify
     _vw_count=$("$JQ_BIN" -er '.files | length' "$_vw_dir/bundle.json" 2>/dev/null) || return 1
     [ "$_vw_count" = 4 ] || return 1
@@ -1540,11 +1561,9 @@ pm_verify_work() { # DIR -> 0 ok, 1 bad
 }
 
 # --------------------------------------------------------------- generation
-# Persist the verified bundle's rules next to the generation config. The
-# platform health probe needs the pool plan of *this* generation (not the last
-# committed applied.json) to decide between a provable fail-closed degraded
-# commit and a real failure, so the rules are part of the generation record:
-# private, root-owned, 0400. A generation without them is unusable.
+# Persist the verified bundle's rules next to the generation config so the
+# committed generation always carries the pool plan it was built from: private,
+# root-owned, 0400. A generation without them is unusable.
 pm_gen_store_rules() { # WORK GEN
     _gsr_work=$1
     _gsr_gen=$2
@@ -1607,9 +1626,20 @@ pm_make_generation() { # WORK RAW32_FILE GEN
 }
 
 # --------------------------------------------------------------- transaction
-pm_receipt_or_die() { # ATTEMPT SNAPSHOT RESULT ERROR GEN
+# A failed or invalid comparison is a pre-switch failure: receipt + barrier
+# first, then quarantine/cleanup and exit. Nothing has been switched yet.
+pm_measure_failed() {
+    CLAIM_STAGE=measure
+    pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed measure-failed ""
+    pm_barrier_or_die "$CLAIM_ATTEMPT" failed measure-failed
+    pm_quarantine "$ST" "$CLAIM_ATTEMPT" measure-failed "$CLAIM_DIR" || :
+    pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
+    die measure-failed 1
+}
+
+pm_receipt_or_die() { # ATTEMPT SNAPSHOT RESULT ERROR GEN DECLARED
     pm_receipt_at "$1" "$2" "$3" "$4" "$5" "${BUNDLE_DIGEST:-}" \
-        "${LOCAL_DIGEST:-}" "${CLAIM_STAGE:-}" || exit 78
+        "${LOCAL_DIGEST:-}" "${CLAIM_STAGE:-}" "${6:-}" || exit 78
     return 0
 }
 
@@ -1847,19 +1877,18 @@ pm_main() {
 if [ "$MODE" = guard ]; then
     _g_active=$(pm_state_active "$ST")
     [ -n "$_g_active" ] || { printf 'apply-v11: guard:no-active\n'; exit 0; }
-    _g_health=0
-    if pm_state_gen_exists "$ST" "$_g_active"; then
-        pm_run_hook platform_health "$(pm_state_gen_dir "$ST" "$_g_active")" >/dev/null 2>&1 || _g_health=$?
-    fi
+    _g_dir=$(pm_state_gen_dir "$ST" "$_g_active")
     # Optional in-lock repair (platform_guard). It is offered only here, on the
     # guard tick with the transaction lock held, so a lock-free observer can
     # never repair anything. A platform without the hook skips it, and its
-    # verdict never changes the health result: a failed repair is an attention
+    # verdict never changes the guard result: a failed repair is an attention
     # note the hook leaves behind, not a guard failure.
     if command -v platform_guard >/dev/null 2>&1; then
-        pm_run_hook platform_guard "$(pm_state_gen_dir "$ST" "$_g_active")" >/dev/null 2>&1 || :
+        pm_run_hook platform_guard "$_g_dir" >/dev/null 2>&1 || :
     fi
-    [ "$_g_health" = 0 ] || exit 1
+    # The guard observes process ownership only. Network quality is measured
+    # for a candidate before a switch and never gates a running generation.
+    pm_run_hook platform_verify "$_g_dir" >/dev/null 2>&1 || exit 1
     printf 'apply-v11: guard:ok\n'
     exit 0
 fi
@@ -1907,11 +1936,14 @@ elif [ "$_claim_rc" -ne 0 ]; then
     die claim-failed 1
 fi
 
+# Identity evidence for a failed/invalid-bundle receipt: read from the claimed
+# bundle before it is copied, so a copy failure is still bound to this attempt.
+DECLARED_BUNDLE_DIGEST=$(pm_declared_bundle_digest "$CLAIM_DIR" 2>/dev/null || :)
 WORK=$ST/work-$CLAIM_ATTEMPT
 rm -rf -- "$WORK" 2>/dev/null || :
 cp -a -- "$CLAIM_DIR" "$WORK" 2>/dev/null || {
     CLAIM_STAGE=work
-    pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed invalid-bundle ""
+    pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed invalid-bundle "" "${DECLARED_BUNDLE_DIGEST:-}"
     pm_quarantine "$ST" "$CLAIM_ATTEMPT" invalid-bundle "$CLAIM_DIR" || :
     pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
     die invalid-bundle 1
@@ -1920,7 +1952,7 @@ cp -a -- "$CLAIM_DIR" "$WORK" 2>/dev/null || {
 [ -d "$WORK" ] && chmod 700 -- "$WORK" 2>/dev/null || :
 if ! pm_verify_work "$WORK"; then
     CLAIM_STAGE=verify
-    pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed invalid-bundle ""
+    pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed invalid-bundle "" "${DECLARED_BUNDLE_DIGEST:-}"
     pm_barrier_or_die "$CLAIM_ATTEMPT" failed invalid-bundle
     pm_quarantine "$ST" "$CLAIM_ATTEMPT" invalid-bundle "$CLAIM_DIR" || :
     pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
@@ -2004,7 +2036,7 @@ if pm_applied_exists; then
             pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
             die conflict 1
         fi
-        if [ "$_dd_result" = applied ]; then
+        if [ "$_dd_result" = applied ] || [ "$_dd_result" = applied-degraded ]; then
             if pm_state_gen_exists "$ST" "$_dd_gen" &&
                pm_state_gen_meta_ok "$ST" "$_dd_gen" "$_dd_snapshot" &&
                pm_run_hook platform_verify "$(pm_state_gen_dir "$ST" "$_dd_gen")" >/dev/null 2>&1; then
@@ -2015,40 +2047,6 @@ if pm_applied_exists; then
                 exit 0
             fi
             # Proof failed: fall through and re-apply.
-        else
-            # applied-degraded (v7 3): re-prove the run generation first, then
-            # re-evaluate health. Without proof no success-class result is
-            # written.
-            if ! pm_state_gen_exists "$ST" "$_dd_gen" ||
-               ! pm_state_gen_meta_ok "$ST" "$_dd_gen" "$_dd_snapshot" ||
-               ! pm_run_hook platform_verify "$(pm_state_gen_dir "$ST" "$_dd_gen")" >/dev/null 2>&1; then
-                CLAIM_STAGE=dedupe
-                pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed unknown "$_dd_gen"
-                pm_barrier_or_die "$CLAIM_ATTEMPT" failed unknown
-                pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
-                die dedupe-verify-failed 1
-            fi
-            _dd_health=0
-            pm_run_hook platform_health "$(pm_state_gen_dir "$ST" "$_dd_gen")" >/dev/null 2>&1 || _dd_health=$?
-            _dd_new=applied-degraded
-            [ "$_dd_health" -eq 0 ] && _dd_new=applied
-            case $_dd_health in
-                0|2) ;;
-                *)
-                    CLAIM_STAGE=dedupe
-                    pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed unknown "$_dd_gen"
-                    pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
-                    die dedupe-health-failed 1
-                    ;;
-            esac
-            pm_write_applied "$_dd_gen" "$(pm_state_applied_get "$ST" attempt 2>/dev/null || :)" \
-                "$_dd_snapshot" "$_dd_version" "$_dd_bundle" "$_dd_local" "$_dd_new" ||
-                die state-write 78
-            CLAIM_STAGE=dedupe
-            pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" "$_dd_new" "" "$_dd_gen"
-            pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
-            printf 'apply-v11: %s\n' "$_dd_new"
-            exit 0
         fi
     else
         case $_dd_version in ''|*[!0-9]*) _dd_version=0 ;; esac
@@ -2070,33 +2068,111 @@ fi
 
 # ------------------------------------------------- device-local measurement
 # Pool selection is what *this* device just measured on this network; the
-# controller's run.json is a delivery summary, not a ranking. The measurement
+# controller's run.json is a delivery summary, not a ranking. The comparison
 # runs on the verified WORK copy after dedupe (so a skipped identical bundle
-# never probes again) and before the generation, because its output is the
-# materialise input. It is exported as V11_MEASUREMENTS for
-# platform_materialize. A failed or invalid measurement is a pre-switch
-# failure: failed/measure-failed, a barrier so the attempt is not redelivered,
-# and no pointer, service or generation change.
+# never compares again) and before the generation, because its output is the
+# materialise input. Candidate paths and the active generation's current paths
+# are measured together in one round and compared pool by pool; only a strictly
+# higher candidate score is applied, a tie keeps the running generation. A
+# failed or invalid comparison is a pre-switch failure: failed/measure-failed,
+# a barrier so the attempt is not redelivered, and no pointer, service or
+# generation change.
 MEASUREMENTS=
 if command -v platform_measure >/dev/null 2>&1; then
     pm_step measure
     MEASUREMENTS=$ST/measurements-$CLAIM_ATTEMPT.json
     rm -f -- "$MEASUREMENTS" 2>/dev/null || :
-    if ! pm_run_hook platform_measure "$WORK" "$MEASUREMENTS" >/dev/null 2>&1 ||
-        [ ! -f "$MEASUREMENTS" ] || [ -L "$MEASUREMENTS" ] ||
-        ! "$JQ_BIN" -e 'type == "array"' "$MEASUREMENTS" >/dev/null 2>&1; then
-        CLAIM_STAGE=measure
-        pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" failed measure-failed ""
-        pm_barrier_or_die "$CLAIM_ATTEMPT" failed measure-failed
-        pm_quarantine "$ST" "$CLAIM_ATTEMPT" measure-failed "$CLAIM_DIR" || :
-        pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
-        die measure-failed 1
+    _cmp_engine=${V11_PKG_ROOT:-}/core/compare.jq
+    [ -f "$_cmp_engine" ] && [ ! -L "$_cmp_engine" ] || _cmp_engine=$core/compare.jq
+    [ -f "$_cmp_engine" ] && [ ! -L "$_cmp_engine" ] || pm_measure_failed
+    _cmp_dir=$INPUTS/compare
+    rm -rf -- "$_cmp_dir" 2>/dev/null || :
+    mkdir -- "$_cmp_dir" 2>/dev/null || pm_measure_failed
+    chmod 700 -- "$_cmp_dir" 2>/dev/null || pm_measure_failed
+    # The untouched published snapshot stays beside the private union plan:
+    # the sampler validates publication and reproduces this exact plan before
+    # it spends any further outbound request.
+    cp -- "$WORK/snapshot.json" "$_cmp_dir/published.json" || pm_measure_failed
+    cp -- "$WORK/devices.json" "$WORK/rules.json" "$WORK/run.json" "$_cmp_dir/" ||
+        pm_measure_failed
+    # Baseline: the active generation must still be the committed one. An
+    # active pointer is only usable when applied.json names it and its meta
+    # still hashes the config bytes; a first install has neither.
+    _cmp_active=$(pm_read_active)
+    if [ -n "$_cmp_active" ]; then
+        pm_gen_valid "$_cmp_active" || pm_measure_failed
+        [ "$(pm_applied_state)" = ok ] || pm_measure_failed
+        _cmp_applied_snapshot=$(pm_state_applied_get "$ST" snapshot_id 2>/dev/null) || pm_measure_failed
+        _cmp_applied_gen=$(pm_state_applied_get "$ST" gen 2>/dev/null) || pm_measure_failed
+        [ "$_cmp_applied_gen" = "$_cmp_active" ] || pm_measure_failed
+        pm_state_gen_meta_ok "$ST" "$_cmp_active" "$_cmp_applied_snapshot" ||
+            pm_measure_failed
+        cat -- "$(pm_state_gen_config "$ST" "$_cmp_active")" > "$_cmp_dir/active.json" ||
+            pm_measure_failed
+    else
+        [ "$(pm_applied_state)" = none ] || pm_measure_failed
+        printf 'null\n' > "$_cmp_dir/active.json" || pm_measure_failed
     fi
+    "$JQ_BIN" -e --arg id "$DEVICE" \
+        '[.devices[] | select(.id == $id)] | select(length == 1) | .[0]' \
+        "$WORK/devices.json" > "$_cmp_dir/device.json" || pm_measure_failed
+    "$JQ_BIN" -n --arg phase prepare --slurpfile snapshot "$WORK/snapshot.json" \
+        --slurpfile active "$_cmp_dir/active.json" --slurpfile rules "$WORK/rules.json" \
+        --slurpfile device "$_cmp_dir/device.json" -f "$_cmp_engine" \
+        > "$_cmp_dir/plan.json" || pm_measure_failed
+    "$JQ_BIN" -e '.snapshot | select(type == "object")' "$_cmp_dir/plan.json" \
+        > "$_cmp_dir/snapshot.json" || pm_measure_failed
+    pm_run_hook platform_measure "$_cmp_dir" "$MEASUREMENTS" >/dev/null 2>&1 ||
+        pm_measure_failed
+    [ -f "$MEASUREMENTS" ] && [ ! -L "$MEASUREMENTS" ] || pm_measure_failed
+    "$JQ_BIN" -e 'type == "array"' "$MEASUREMENTS" >/dev/null 2>&1 || pm_measure_failed
+    "$JQ_BIN" -n --arg phase decide --slurpfile plan "$_cmp_dir/plan.json" \
+        --slurpfile measurements "$MEASUREMENTS" -f "$_cmp_engine" \
+        > "$_cmp_dir/decision.json" || pm_measure_failed
+    "$JQ_BIN" -e '(.measurements|type)=="array" and
+        ((.comparison|type)=="object") and
+        ((.comparison|keys)==["candidate","current","decision"]) and
+        (.comparison.candidate|type)=="number" and
+        .comparison.candidate >= 0 and .comparison.candidate <= 100 and
+        (.comparison.current|type)=="number" and
+        .comparison.current >= 0 and .comparison.current <= 100 and
+        .comparison.decision == (if .comparison.candidate > .comparison.current
+                                 then "apply" else "keep" end)' \
+        "$_cmp_dir/decision.json" >/dev/null 2>&1 || pm_measure_failed
+    "$JQ_BIN" -c '.comparison' "$_cmp_dir/decision.json" > "$WORK/comparison.json" ||
+        pm_measure_failed
+    pm_state_sync_path "$WORK/comparison.json" && pm_state_sync_path "$WORK" ||
+        die state-write 78
+    "$JQ_BIN" '.measurements' "$_cmp_dir/decision.json" > "$MEASUREMENTS" ||
+        die state-write 78
+    _cmp_decision=$("$JQ_BIN" -r '.comparison.decision' "$_cmp_dir/decision.json") ||
+        pm_measure_failed
+    if [ "$_cmp_decision" = keep ]; then
+        # A tie or a weaker candidate keeps the active generation untouched.
+        # The receipt records the bounded scores, a valid active generation and
+        # stage score-not-higher; error stays null (the outcome is skipped, not
+        # a failure) or the controller refuses it.
+        [ "$(pm_read_active)" = "$_cmp_active" ] || pm_measure_failed
+        pm_gen_valid "$_cmp_active" || pm_measure_failed
+        # The kept attempt never created a new generation: bind its claim
+        # record to the active generation as well, so the receipt identity is
+        # provable (all six fields) if a crash lands before cleanup.
+        pm_claim_attach "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" "$CLAIM_DIR" \
+            "$_cmp_active" "$BUNDLE_DIGEST" "$LOCAL_DIGEST" || die state-write 78
+        CLAIM_STAGE=score-not-higher
+        pm_receipt_or_die "$CLAIM_ATTEMPT" "$CLAIM_SNAPSHOT" skipped "" "$_cmp_active"
+        pm_clear_txn "$ST" "$CLAIM_ATTEMPT" || :
+        printf 'apply-v11: skipped:score-not-higher\n'
+        exit 0
+    fi
+    [ "$_cmp_decision" = apply ] || pm_measure_failed
+    [ "$(pm_read_active)" = "$_cmp_active" ] || pm_measure_failed
     export V11_MEASUREMENTS=$MEASUREMENTS
 else
-    # No measurement hook: make sure an inherited value cannot smuggle a
-    # ranking into a platform that never measured this snapshot.
+    # No measurement hook: a platform that never measured this snapshot must
+    # not inherit a ranking from the environment.
     unset V11_MEASUREMENTS 2>/dev/null || :
+    pm_measure_failed
 fi
 
 CLAIM_STAGE=generation
@@ -2147,14 +2223,7 @@ pm_run_hook platform_verify "$(pm_state_gen_dir "$ST" "$GEN_NEW")" >/dev/null 2>
     pm_fail_transaction verify-failed
     exit 1
 }
-pm_step health
-_health=0
-pm_run_hook platform_health "$(pm_state_gen_dir "$ST" "$GEN_NEW")" >/dev/null 2>&1 || _health=$?
-case $_health in
-    0) _result=applied ;;
-    2) _result=applied-degraded ;;
-    *) pm_fail_transaction health-failed; exit 1 ;;
-esac
+_result=applied
 
 CLAIM_STAGE=verified
 pm_pending_write verified "$GEN_OLD" "$GEN_NEW" "$CLAIM_SNAPSHOT" "$VERSION" \

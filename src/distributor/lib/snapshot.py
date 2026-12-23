@@ -42,6 +42,9 @@ if (map(.tag)|unique|length) != length then error("tag collision after rename") 
 '''
 
 # Input: ranked measurements. $limit and $nodes come from the caller.
+# score.jq owns the policy order (bounded 0..100 quality, higher is better,
+# descending score then ascending tag); this program only keeps that order and
+# maps tags back to their snapshot nodes. It never re-sorts or re-scores.
 RANK_JQ = r'''
 [.[] | select(.eligible == true) | .tag] as $tags |
 if ($tags|unique|length) != ($tags|length) then error("duplicate measurement") else
@@ -51,7 +54,6 @@ if ($tags|unique|length) != ($tags|length) then error("duplicate measurement") e
 
 MEASUREMENT_SHAPE = ('type=="array" and (map(.tag)==($n[0]|map(.tag))) and '
                      'all(.[]; (.eligible|type)=="boolean")')
-MEASUREMENT_ALL_INELIGIBLE = 'all(.[]; .eligible==false)'
 RUN_SUMMARY = ('type=="object" and .version==$ver and (.total_nodes|type)=="number" '
                'and (.batches|type)=="number" and (.selected_nodes|type)=="number"')
 
@@ -115,6 +117,8 @@ class Build:
         self.sample = str(config.engine_path('engine.sample'))
         self.score = str(config.engine_path('engine.score'))
         self.max_selected = int(config.get('snapshot.max_selected'))
+        if not 1 <= self.max_selected <= contract.SNAPSHOT_MAX_SELECTED:
+            raise Failure('arguments')
         self.env = dict(os.environ)
         self.env['JQ'] = self.jq
         self.env['LC_ALL'] = 'C'
@@ -377,19 +381,11 @@ class Build:
         except (OSError, ValueError):
             raise Failure('sampling-fault')
         if rc != 0:
-            try:
-                lines = (directory / 'sample.err').read_text(
-                    encoding='utf-8', errors='replace').splitlines()
-            except OSError:
-                lines = []
-            if not lines or lines[-1].strip() != 'sample: no-eligible-measurements':
-                raise Failure('sampling-fault')
+            raise Failure('sampling-fault')
         measurements_json = directory / 'out' / 'measurements.json'
         if not self._jq_check(['--slurpfile', 'n', str(directory / 'nodes'), MEASUREMENT_SHAPE],
                               in_path=measurements_json):
             raise Failure('invalid-measurements')
-        if rc != 0 and not self._jq_check([MEASUREMENT_ALL_INELIGIBLE], in_path=measurements_json):
-            raise Failure('sampling-fault')
         with open(measurements, 'ab') as out_stream:
             result = subprocess.run([self.jq, '-c', '.[]', str(measurements_json)],
                                     stdin=subprocess.DEVNULL, stdout=out_stream,

@@ -9,13 +9,24 @@
 
 CONF_KEYS='PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG BASE_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN
 XRAY_BIN JQ_BIN CURL_BIN SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR
-LOGROTATE_DIR XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK HEALTH_TIMEOUT
-APPLY_SETTLE_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END'
+LOGROTATE_DIR XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK
+SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END'
+# Retired keys from the removed network-health gate. They are still accepted
+# (and ignored) so an existing configuration keeps parsing across an upgrade;
+# they are not part of the required key set and never reach the runtime.
+RETIRED_CONF_KEYS='HEALTH_TIMEOUT APPLY_SETTLE_SECONDS'
 
 conf_keys() { printf '%s\n' $CONF_KEYS; }
 
 conf_has_key() { # KEY
     case " $(printf '%s' "$CONF_KEYS" | tr '\n' ' ') " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+conf_is_retired_key() { # KEY
+    case " $(printf '%s' "$RETIRED_CONF_KEYS" | tr '\n' ' ') " in
         *" $1 "*) return 0 ;;
     esac
     return 1
@@ -62,6 +73,11 @@ conf_load() { # FILE
         cl_key=${cl_line%%=*}
         cl_val=${cl_line#*=}
         case $cl_key in *[!A-Z0-9_]*) die "invalid configuration key at line $cl_lineno" ;; esac
+        if conf_is_retired_key "$cl_key"; then
+            case $cl_seen in *" $cl_key "*) die "duplicate configuration key: $cl_key" ;; esac
+            cl_seen="$cl_seen$cl_key "
+            continue
+        fi
         conf_has_key "$cl_key" || die "unknown configuration key: $cl_key"
         case $cl_seen in *" $cl_key "*) die "duplicate configuration key: $cl_key" ;; esac
         cl_seen="$cl_seen$cl_key "
@@ -112,8 +128,6 @@ conf_validate() {
         ''|[!a-z]*|*[!a-z0-9-]*) die 'PLATFORM must match [a-z][a-z0-9-]*' ;;
     esac
     valid_uint "$GUARD_TICK" 1 86400 || die 'GUARD_TICK must be 1..86400'
-    valid_uint "$HEALTH_TIMEOUT" 1 3600 || die 'HEALTH_TIMEOUT must be 1..3600'
-    valid_uint "$APPLY_SETTLE_SECONDS" 0 600 || die 'APPLY_SETTLE_SECONDS must be 0..600'
     valid_uint "$SAMPLE_PORT_WINDOW_START" 1024 65535 ||
         die 'SAMPLE_PORT_WINDOW_START must be 1024..65535'
     valid_uint "$SAMPLE_PORT_WINDOW_END" 1025 65536 ||
@@ -161,8 +175,8 @@ conf_export() {
     export PREFIX STATE_DIR INBOX_DIR LOG_DIR XRAY_CONFIG XRAY_ASSET_DIR XRAY_ASSET_DROPIN
     export XRAY_BIN JQ_BIN CURL_BIN
     export SS_BIN TIMEOUT_BIN FLOCK_BIN SYSTEMCTL_BIN SYSTEMD_UNIT_DIR LOGROTATE_DIR
-    export XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK HEALTH_TIMEOUT
-    export APPLY_SETTLE_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
+    export XRAY_UNIT UNIT_PREFIX PLATFORM GUARD_TICK
+    export SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
     export PLATFORM_DIR GUARD_UNIT APPLY_UNIT TIMER_UNIT LOGROTATE_FILE
     export XRAY_ASSET_DROPIN_DIR
     export DEVICE_FILE INSTALLED_MANIFEST GUARD_LOG APPLIED_STATE PENDING_STATE

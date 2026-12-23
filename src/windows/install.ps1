@@ -611,7 +611,7 @@ try {
         Write-Output ('proxy-package: services=' + $P.SupervisorService + ',' + $P.XrayService + ' registered, not started')
         if (-not $NoServices) { Write-Output 'proxy-package: the first claimed bundle starts Xray; see docs/INSTALL.md' }
     }
-    Write-Output 'proxy-package: next: apply.ps1 (apply a published bundle); status.ps1 (health)'
+    Write-Output 'proxy-package: next: apply.ps1 (apply a published bundle); status.ps1 (state)'
     # The installer never changes the running state, so the operator has to
     # start the supervisor; the inbox poll only runs inside that service.
     if (-not $alreadyInstalled -and -not $NoServices) {

@@ -111,20 +111,50 @@ while [ "$#" -ge 2 ]; do
 done
 [ -n "$inbox" ] && [ -n "$out" ] || exit 2
 [ -n "${V11_SAMPLE_FILE:-}" ] && [ -f "$V11_SAMPLE_FILE" ] || exit 1
-[ -n "${V11_SAMPLE_ENV_LOG:-}" ] && printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
-    "$shardval" "$SAMPLE_PORT_WINDOW_START" "$SAMPLE_PORT_WINDOW_END" \
+[ -n "${V11_SAMPLE_ENV_LOG:-}" ] && printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \\
+    "$shardval" "$SAMPLE_PORT_WINDOW_START" "$SAMPLE_PORT_WINDOW_END" \\
     "$PM_SAMPLE_BUDGET" "$state" "$work" >> "$V11_SAMPLE_ENV_LOG"
 mkdir -p -- "$out" || exit 1
-if [ -n "$shardval" ]; then
-    # Like the real sampler: publish only this shard's residue class, in the
-    # original snapshot order, with the global position kept as the row key.
-    idx=${shardval%%/*} k=${shardval#*/}
-    "${JQ:-jq}" -c --argjson i "$idx" --argjson k "$k" \
-        '[to_entries[] | select((.key % $k) == $i)
-          | {key:(.key|tostring)} + .value]' \
-        "$V11_SAMPLE_FILE" > "$out/measurements.json" || exit 1
+[ -n "$shardval" ] || shardval=0/1
+idx=${shardval%%/*} k=${shardval#*/}
+if [ -f "$inbox/plan.json" ]; then
+    # Joint comparison plan: map each union path back to the published node
+    # tag the fixture measures, and fall back to an ineligible row for a path
+    # that only the old generation carried.
+    "${JQ:-jq}" -nc --slurpfile fx "$V11_SAMPLE_FILE" \\
+        --argjson i "$idx" --argjson k "$k" --slurpfile plan "$inbox/plan.json" '
+        ($fx[0] | map({key:.tag, value:.}) | from_entries) as $by
+        | ([$plan[0].pools[].new[] | {key:.path, value:.tag}] | from_entries) as $newmap
+        | [$plan[0].snapshot.nodes[] as $n
+           | ($newmap[$n.tag]) as $orig | $by[$orig] as $row
+           | {tag:$n.tag, measured:true,
+              eligible:(if $row == null then false else ($row.eligible // false) end),
+              reliability:(if $row == null then 0
+                           else ($row.reliability //
+                                 (if ($row.eligible // false) then 1 else 0 end)) end),
+              rtt:(if $row == null then null else ($row.rtt // null) end),
+              speed:(if $row == null then null else ($row.speed // null) end),
+              country:(if $row == null then "" else ($row.country // "") end),
+              sites:(if $row == null then {} else ($row.sites // {}) end)}]
+        | [to_entries[] | select((.key % $k) == $i) | .value]
+        ' > "$out/measurements.json" || exit 1
 else
-    cp -- "$V11_SAMPLE_FILE" "$out/measurements.json" || exit 1
+    # Direct hook test: the inbox snapshot already carries the measured tags.
+    "${JQ:-jq}" -c --slurpfile fx "$V11_SAMPLE_FILE" \\
+        --argjson i "$idx" --argjson k "$k" '
+        ($fx[0] | map({key:.tag, value:.}) | from_entries) as $by
+        | [.nodes[] as $n | $by[$n.tag] as $row
+           | {tag:$n.tag, measured:true,
+              eligible:(if $row == null then false else ($row.eligible // false) end),
+              reliability:(if $row == null then 0
+                           else ($row.reliability //
+                                 (if ($row.eligible // false) then 1 else 0 end)) end),
+              rtt:(if $row == null then null else ($row.rtt // null) end),
+              speed:(if $row == null then null else ($row.speed // null) end),
+              country:(if $row == null then "" else ($row.country // "") end),
+              sites:(if $row == null then {} else ($row.sites // {}) end)}]
+        | [to_entries[] | select((.key % $k) == $i) | .value]
+        ' "$inbox/snapshot.json" > "$out/measurements.json" || exit 1
 fi
 '''
 # Recording double for platform/android/firewall.sh. It keeps a one-line state
@@ -496,6 +526,55 @@ def regen_manifest(tree):
     (Path(tree) / 'MANIFEST.sha256').write_text('\n'.join(lines) + '\n')
 
 
+UPGRADE_FAULT_PATCHES = {
+    'after-replace': [(
+        "# Prove the replaced set before recording success.\n",
+        "fail_upgrade 'injected failure after replacement (test hook)'\n"
+        "# Prove the replaced set before recording success.\n",
+    )],
+    'rollback': [
+        (
+            "rollback() {\n    rb_ok=1\n",
+            "rollback() {\n    return 1\n    rb_ok=1\n",
+        ),
+        (
+            "# Prove the replaced set before recording success.\n",
+            "fail_upgrade 'injected failure with an unconfirmed rollback (test hook)'\n"
+            "# Prove the replaced set before recording success.\n",
+        ),
+    ],
+    'before-replace': [(
+        "    # Re-prove the target immediately before the swap: the pre-CAS read and this\n",
+        "    if [ -e \"$dst\" ]; then\n"
+        "        printf '\\n# injected edit\\n' >> \"$dst\" 2>/dev/null || :\n"
+        "    fi\n"
+        "    # Re-prove the target immediately before the swap: the pre-CAS read and this\n",
+    )],
+}
+
+
+def with_script_fault(tree, rel, patches, action):
+    """Apply a test-only fault to a copied bundle script, then restore it.
+
+    The production entry points carry no environment-controlled fault hooks;
+    tests patch their private bundle copy and keep its manifest in sync.
+    """
+    path = Path(tree) / rel
+    original = path.read_bytes()
+    text = path.read_text()
+    for old, new in patches:
+        if old not in text:
+            raise AssertionError('fault anchor missing in %s: %r' % (rel, old))
+        text = text.replace(old, new, 1)
+    path.write_text(text)
+    regen_manifest(tree)
+    try:
+        return action()
+    finally:
+        path.write_bytes(original)
+        regen_manifest(tree)
+
+
 def tree_snapshot(root):
     snap = {}
     root = Path(root)
@@ -653,13 +732,9 @@ class Case:
             'EXEMPT_DESTS=0.0.0.0/8 127.0.0.0/8',
             'FW_BASELINE_REQUIRED=yes',
             'GUARD_TICK=300',
-            'HEALTH_TIMEOUT=10',
-            # The suite keeps the pre-sampling cadence (diagnostic and 204 every
-            # tick) so the existing cases still describe the same ticks; the
-            # sampling cases override these values or drop the keys entirely.
+            # The suite keeps the diagnostic on every tick so the existing
+            # cases describe the same ticks; the sampling case overrides it.
             'GUARD_MANAGED_EVERY=1',
-            'HEALTH_EXTERNAL_EVERY=0',
-            'APPLY_SETTLE_SECONDS=0',
             'SSHD_RETRY_SECONDS=60',
             'ATTEMPTED_ORPHAN_SECONDS=900',
             'SAMPLE_PORT_WINDOW_START=18000',
@@ -669,7 +744,7 @@ class Case:
         self.conf.chmod(0o600)
 
     def env(self, extra=None):
-        e = dict(os.environ)
+        e = clean_env()
         e.update({
             'TMPDIR': str(self.tmp),
             'FAKE_XRAY_PORT': str(self.health_port),
@@ -857,21 +932,13 @@ class Case:
         path.write_text('\n'.join(lines) + '\n')
         path.chmod(0o600)
 
-    def drop_conf(self, *keys):
-        """Remove keys from the installed configuration (an older file)."""
-        path = self.prefix / 'config' / 'android.conf'
-        keep = [line for line in path.read_text().splitlines()
-                if line.split('=', 1)[0] not in keys]
-        path.write_text('\n'.join(keep) + '\n')
-        path.chmod(0o600)
-
     def state_snapshot(self):
-        """The package state as a tick must leave it: everything except the two
-        schedule files the guard rewrites on purpose (state/health-external and
-        state/guard-managed-sample). No generation, applied record, stat or rule
-        may change behind them."""
+        """The package state as a tick must leave it: everything except the
+        diagnostic counter the guard rewrites on purpose
+        (state/guard-managed-sample). No generation, applied record, stat or
+        rule may change behind it."""
         return {k: v for k, v in tree_snapshot(self.state).items()
-                if k not in ('health-external', 'guard-managed-sample')}
+                if k != 'guard-managed-sample'}
 
     def ktool_log(self):
         """Every kernel-tool invocation the baseline walked (V11_TEST_TOOL_LOG)."""
@@ -901,13 +968,22 @@ class Case:
         return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env=self.env(env_extra), text=True, timeout=120)
 
-    def upgrade(self, source=None, env_extra=None, dry=False):
-        cmd = ['sh', str(self.prefix / 'bin' / 'upgrade.sh'),
-               '--source', str(source or self.bundle)]
+    def upgrade(self, source=None, env_extra=None, dry=False, fault=None):
+        """Run the NEW bundle's upgrade entry against the installed prefix."""
+        src = Path(source) if source else self.bundle
+        cmd = ['sh', str(src / 'bin' / 'upgrade.sh'),
+               '--source', str(src), '--prefix', str(self.prefix)]
         if dry:
             cmd.append('--dry-run')
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=self.env(env_extra), text=True, timeout=120)
+
+        def run():
+            return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=self.env(env_extra), text=True, timeout=120)
+
+        if fault is None:
+            return run()
+        return with_script_fault(src, 'bin/upgrade.sh',
+                                 UPGRADE_FAULT_PATCHES[fault], run)
 
     def make_source(self, version=2, pools=None):
         src = self.root / 'src'
@@ -921,7 +997,7 @@ class Case:
                        'retained': True,
                        'outbound': {'tag': 'n1', 'protocol': 'vless',
                                     'settings': {'vnext': [{
-                                        'address': '192.0.2.1', 'port': 443,
+                                        'address': '192.0.2.%d' % version, 'port': 443,
                                         'users': [{'id': '11111111-1111-4111-8111-111111111111',
                                                    'encryption': 'none'}]}]},
                                     'streamSettings': {'network': 'tcp'}}}],
@@ -1784,7 +1860,7 @@ def test_contract_parity(c):
     c.check('parity/apply-v11',
             subprocess.run(['cmp', '-s', str(ANDROID / 'core' / 'apply-v11.sh'),
                             str(COMMON / 'core' / 'apply-v11.sh')]).returncode == 0)
-    for name in ('build.jq', 'score.jq', 'check-pools.sh', 'validate.sh',
+    for name in ('build.jq', 'compare.jq', 'sample.sh', 'score.jq', 'validate.sh',
                  'validate-input.jq', 'canonical-json.jq', 'sample-example.json'):
         c.check('parity/core-%s' % name,
                 subprocess.run(['cmp', '-s', str(ANDROID / 'core' / name),
@@ -1964,6 +2040,780 @@ def measure_node(tag, address):
     }
 
 
+# core/sample.sh's per-path network window is exercised for real: xray is a
+# double that binds the port the rendered config names, curl is a double that
+# sleeps and codes from a scenario file and records the --max-time it was
+# given, and ss reports the real /proc listeners so port ownership is checked
+# against a live process. No outbound socket is opened on the phone or here:
+# only the answers are scripted, the probe lifecycle is the shipped one.
+SAMPLE_XRAY = r'''#!/usr/bin/env python3
+import json, os, signal, socket, sys, time
+args = sys.argv[1:]
+if args and args[0] == 'version':
+    print('fake xray 0.0'); sys.exit(0)
+if 'run' not in args:
+    sys.exit(0)
+cfg = None
+for i, a in enumerate(args):
+    if a in ('-config', '-c') and i + 1 < len(args):
+        cfg = args[i + 1]
+if not cfg or not os.path.isfile(cfg):
+    sys.exit(2)
+try:
+    doc = json.load(open(cfg))
+except Exception:
+    sys.exit(3)
+socks = []
+for inb in (doc.get('inbounds') or []):
+    if isinstance(inb.get('port'), int):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(('127.0.0.1', inb['port']))
+        s.listen(16)
+        socks.append(s)
+log = os.environ.get('SAMPLE_TEST_XRAY_LOG')
+if log:
+    try:
+        with open(log, 'a') as fh:
+            fh.write(json.dumps(doc, separators=(',', ':')) + '\n')
+    except OSError:
+        pass
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+while True:
+    time.sleep(1)
+'''
+
+SAMPLE_CURL = r'''#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+url = limit = dest = None
+for i, a in enumerate(args):
+    if a == '--url' and i + 1 < len(args):
+        url = args[i + 1]
+    elif a == '--max-time' and i + 1 < len(args):
+        limit = float(args[i + 1])
+    elif a == '-o' and i + 1 < len(args):
+        dest = args[i + 1]
+if url is None:
+    url = args[-1]
+if limit is None:
+    limit = 8.0
+scen = json.load(open(os.environ['SAMPLE_TEST_SCENARIO']))
+log = os.environ.get('SAMPLE_TEST_CURL_LOG')
+done = 0
+if log and os.path.exists(log):
+    with open(log) as fh:
+        done = len(fh.read().splitlines())
+rule = dict(scen.get('default') or {})
+for cand in scen.get('rules') or []:
+    if cand.get('match') and cand['match'] in url:
+        rule = dict(cand)
+        break
+first = scen.get('first')
+if first and done < int(first.get('count', 0)):
+    rule = dict(first.get('rule') or {})
+if log:
+    with open(log, 'a') as fh:
+        fh.write('%.1f\t%s\n' % (limit, url))
+delay = float(rule.get('delay', 0))
+code = int(rule.get('code', 204))
+rc = int(rule.get('rc', 0))
+size = rule.get('size')
+if size == 'from_url':
+    size = int(url.rsplit('/', 1)[-1] or 0)
+size = int(size or 0)
+# A ceiling reached is a timeout: curl exits 28 and prints no metric line, so
+# the sampler cannot read it as an answer.
+if delay > limit:
+    time.sleep(limit)
+    sys.exit(28)
+time.sleep(delay)
+if rc != 0:
+    sys.exit(rc)
+body = rule.get('body')
+if body is not None and dest and dest != '/dev/null':
+    with open(dest, 'w') as fh:
+        fh.write(body)
+speed = (size / delay) if delay > 0 else float(size or 1024)
+sys.stdout.write('%03d %.6f %.1f %d\n' % (code, delay or 0.001, speed, size))
+sys.exit(0)
+'''
+
+SAMPLE_SS = r'''#!/usr/bin/env python3
+import os
+seen = {}
+for path, v6 in (('/proc/net/tcp', False), ('/proc/net/tcp6', True)):
+    try:
+        rows = open(path).read().splitlines()[1:]
+    except OSError:
+        continue
+    for row in rows:
+        f = row.split()
+        if len(f) < 10 or f[3] != '0A':
+            continue
+        addr, port = f[1].split(':')
+        if v6:
+            ip = '[::]'
+        else:
+            ip = '.'.join(str(int(addr[i:i + 2], 16)) for i in (6, 4, 2, 0))
+        seen[(ip, int(port, 16))] = f[9]
+inodes = set(seen.values())
+owner = {}
+for pid in os.listdir('/proc'):
+    if not pid.isdigit():
+        continue
+    try:
+        fds = os.listdir('/proc/%s/fd' % pid)
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            link = os.readlink('/proc/%s/fd/%s' % (pid, fd))
+        except OSError:
+            continue
+        if link.startswith('socket:['):
+            ino = link[8:-1]
+            if ino in inodes and ino not in owner:
+                owner[ino] = (int(pid), int(fd))
+for (ip, port), ino in sorted(seen.items()):
+    pid, fd = owner.get(ino, (0, 0))
+    print('LISTEN 0 4096 %s:%d 0.0.0.0:* users:(("s",pid=%d,fd=%d))'
+          % (ip, port, pid, fd))
+'''
+
+# Probe tuning the sampler reads from the environment. A suite must never
+# inherit these from the shell that started it: unless a case sets a value on
+# purpose, the packaged defaults (60 s per path, 5/10/5/5 s per request) are
+# what runs. The platform hooks additionally neutralise them at start-up.
+PROBE_ENV = ('PM_NODE_BUDGET', 'PM_LATENCY_TIMEOUT', 'PM_DOWNLOAD_TIMEOUT',
+             'PM_COUNTRY_TIMEOUT', 'PM_SITE_TIMEOUT', 'PROBE_CONNECT_TIMEOUT',
+             'PM_PATH_OVERHEAD', 'PM_BATCH_MARGIN', 'PM_SAMPLE_BUDGET',
+             'V11_SAMPLE_BUDGET', 'V11_SAMPLE_SHARDS', 'V11_MEASURE_SHARDS',
+             'SAMPLE_PORT_WINDOW_START', 'SAMPLE_PORT_WINDOW_END')
+
+
+def clean_env():
+    """The process environment without any inherited probe tuning."""
+    env = dict(os.environ)
+    for name in PROBE_ENV:
+        env.pop(name, None)
+    return env
+
+
+SAMPLE_FAST = {'code': 204, 'delay': 0.02}
+SAMPLE_RULES = {
+    'schema_version': 1,
+    'probe': {'latency_url': 'https://lat.test/', 'download_url': 'https://down.test/',
+              'download_bytes': 1048576, 'download_rounds': 2,
+              'country_url': 'https://trace.test/', 'protected_rounds': 2},
+    'pools': [{'name': 'site_a', 'site': {'url': 'https://sitea.test/x', 'codes': [204]},
+               'take': 2, 'domains': ['domain:sitea.test'], 'empty_policy': 'block'},
+              {'name': 'site_b', 'site': {'url': 'https://siteb.test/x', 'codes': [200]},
+               'take': 2, 'domains': ['domain:siteb.test'], 'empty_policy': 'fallback'}],
+    'default_pool': {'name': 'auto', 'take': 4}}
+SAMPLE_ANSWERS = [
+    {'match': 'down.test', 'code': 200, 'delay': 0.02, 'size': 'from_url'},
+    {'match': 'trace.test', 'code': 200, 'delay': 0.02,
+     'body': 'ip=192.0.2.9\nloc=DE\n'},
+    {'match': 'sitea.test', 'code': 204, 'delay': 0.02},
+    {'match': 'siteb.test', 'code': 200, 'delay': 0.02}]
+
+
+def budget_node(tag, address):
+    return {
+        'tag': tag, 'source_id': 's1', 'digest': '0' * 64, 'retained': True,
+        'outbound': {'tag': tag, 'protocol': 'vless',
+                     'settings': {'vnext': [{
+                         'address': address, 'port': 443,
+                         'users': [{'id': '11111111-1111-4111-8111-111111111111',
+                                    'encryption': 'none'}]}]},
+                     'streamSettings': {'network': 'tcp'}},
+    }
+
+
+def sample_snapshot(nodes):
+    """The fixture nodes with the digest the validator recomputes."""
+    fixed = []
+    for item in nodes:
+        node = dict(item)
+        node['digest'] = hashlib.sha256(
+            json.dumps(node['outbound'], sort_keys=True,
+                       separators=(',', ':')).encode()).hexdigest()
+        fixed.append(node)
+    content = {'schema_version': 1,
+               'nodes': [{'tag': n['tag'], 'source_id': n['source_id'],
+                          'digest': n['digest'], 'retained': n['retained']}
+                         for n in fixed]}
+    chash = hashlib.sha256(json.dumps(content, sort_keys=True,
+                                      separators=(',', ':')).encode()).hexdigest()[:12]
+    return {'schema_version': 1, 'snapshot_id': 'v1-' + chash, 'version': 1,
+            'content_hash': chash, 'generated_at': '2026-11-30T00:00:00Z',
+            'nodes': fixed}
+
+
+def sample_clock(root, env):
+    """Route the sampler's `date +%s` through a deterministic scripted clock.
+
+    The batch-window cut depends on crossing the run deadline inside a probe;
+    real wall-clock boundaries make that test flaky at second resolution. The
+    clock yields 1000s for startup, 1007s through the batch/path/candidate
+    window arithmetic, then 1008s so the run deadline binds at the first
+    request and marks the in-flight path as batch-window-cut.
+    """
+    state = root / 'clock.count'
+    if state.exists():
+        state.unlink()
+    clock = root / 'bin' / 'date'
+    clock.write_text(
+        "#!/bin/sh\n"
+        "f=%s\n"
+        "n=0\n"
+        "if [ -f \"$f\" ]; then n=$(cat \"$f\"); fi\n"
+        "n=$((n + 1))\n"
+        "printf '%%s\\n' \"$n\" > \"$f\"\n"
+        "if [ \"$n\" -eq 1 ]; then printf '1000\\n'\n"
+        "elif [ \"$n\" -le 7 ]; then printf '1007\\n'\n"
+        "else printf '1008\\n'\n"
+        "fi\n" % shlex.quote(str(state)))
+    clock.chmod(0o755)
+    env['PATH'] = str(root / 'bin') + os.pathsep + env.get('PATH', '')
+    return env
+
+
+def sample_env(root, scenario, env_extra):
+    """The three scripted outbound doubles and the environment they read."""
+    (root / 'bin').mkdir(parents=True, exist_ok=True)
+    tools = {}
+    for name, body in (('xray', SAMPLE_XRAY), ('curl', SAMPLE_CURL),
+                       ('ss', SAMPLE_SS)):
+        p = root / 'bin' / name
+        p.write_text(body)
+        p.chmod(0o755)
+        tools[name] = p
+    (root / 'scenario.json').write_text(json.dumps(scenario))
+    env = clean_env()
+    env.update({'JQ': REAL_JQ, 'XRAY': str(tools['xray']),
+                'CURL': str(tools['curl']), 'SS': str(tools['ss']),
+                'SAMPLE_TEST_SCENARIO': str(root / 'scenario.json'),
+                'SAMPLE_TEST_CURL_LOG': str(root / 'curl.log'),
+                'SAMPLE_TEST_XRAY_LOG': str(root / 'xray.log')})
+    env.update({k: str(v) for k, v in env_extra.items()})
+    return env
+
+
+def sample_lab(root, nodes, scenario, env_extra, rules=None):
+    """A throwaway sampler inbox plus the three scripted outbound doubles."""
+    (root / 'inbox').mkdir(parents=True, exist_ok=True)
+    (root / 'state').mkdir(mode=0o700, exist_ok=True)
+    (root / 'inbox' / 'snapshot.json').write_text(
+        json.dumps(sample_snapshot(nodes), separators=(',', ':')) + '\n')
+    (root / 'inbox' / 'rules.json').write_text(
+        json.dumps(rules or SAMPLE_RULES, separators=(',', ':')) + '\n')
+    return sample_env(root, scenario, env_extra)
+
+
+def run_sampler(root, env, sampler, shell=None, args=()):
+    t0 = time.time()
+    r = subprocess.run(
+        list(shell or ['sh']) + [str(sampler), '--inbox', str(root / 'inbox'),
+                                 '--out', str(root / 'out'), '--work', str(root / 'work'),
+                                 '--state', str(root / 'state')] + list(args),
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        timeout=600)
+    return r, time.time() - t0
+
+
+
+# The union snapshot the comparison hands the sampler is not the subscribed
+# snapshot: every node appears once per relay profile a pool gives it (the
+# default pool plus each relayed pool) and the old members of the active
+# configuration are kept beside them. This fixture reproduces that inbox, plan
+# included, so the batch arithmetic is checked against the real path count.
+def budget_relay(letter):
+    """Each relayed pool has its own relay, so the two are two path groups."""
+    return {'enabled': True,
+            'relay': {'host': 'relay-%s.example.test' % letter, 'port': 8388,
+                      'method': '2022-blake3-aes-256-gcm',
+                      'password': 'A' * 43 + '=',
+                      'protocol': 'shadowsocks', 'network': 'tcp'}}
+BUDGET_RULES = dict(SAMPLE_RULES, pools=[
+    {'name': 'pool_a', 'site': {'url': 'https://sitea.test/x', 'codes': [204]},
+     'take': 4, 'domains': ['domain:sitea.test'], 'empty_policy': 'block'},
+    {'name': 'pool_b', 'site': {'url': 'https://siteb.test/x', 'codes': [204]},
+     'take': 4, 'domains': ['domain:siteb.test'], 'empty_policy': 'block'}])
+
+
+def budget_device():
+    return {'id': 'd1', 'platform': 'linux', 'enabled': True,
+            'transport': {'method': 'ssh', 'host': 'localhost', 'port': 22,
+                          'user': 'u', 'key': '/tmp/k', 'privilege': 'none'},
+            'commands': {'apply': 'apply'},
+            'paths': {'config': '/tmp/c', 'state': '/tmp/s', 'package': '/tmp/p',
+                      'jq': REAL_JQ},
+            'health_port': 1,
+            'pool_relays': {'pool_a': budget_relay('a'), 'pool_b': budget_relay('b')},
+            'dns': {}}
+
+
+def budget_outbound(tag, address, hop=None):
+    out = {'tag': tag, 'protocol': 'vless',
+           'settings': {'vnext': [{'address': address, 'port': 443,
+                                   'users': [{'id': '11111111-1111-4111-8111-111111111111',
+                                              'encryption': 'none'}]}]},
+           'streamSettings': {'network': 'tcp'}}
+    if hop:
+        out['streamSettings']['sockopt'] = {'dialerProxy': hop}
+    return out
+
+
+def union_inbox(root, nodes):
+    """The private comparison inbox; returns the de-duplicated path count."""
+    inbox = root / 'inbox'
+    inbox.mkdir(parents=True, exist_ok=True)
+    (root / 'state').mkdir(mode=0o700, exist_ok=True)
+    published = sample_snapshot(
+        [budget_node(('m%d' % i), '198.18.%d.%d' % (i // 200, i % 200 + 1))
+         for i in range(nodes)])
+    device = budget_device()
+    outs = []
+    for name in ('auto', 'pool_a', 'pool_b'):
+        for i in range(2):
+            hop = None if name == 'auto' else 'hop-%s-%d' % (name, i)
+            outs.append(budget_outbound('pm-%s-%d' % (name, i),
+                                        '203.0.113.%d' % (i + 1), hop))
+            if hop:
+                outs.append({'tag': hop, 'protocol': 'shadowsocks',
+                             'settings': {'servers': [{
+                                 'address': 'relay-%s-old.example.test' % name[-1],
+                                 'port': 8388,
+                                 'method': '2022-blake3-aes-256-gcm',
+                                 'password': 'A' * 43 + '='}]},
+                             'streamSettings': {'network': 'tcp'}})
+    active = {'outbounds': outs,
+              'routing': {'balancers': [{'tag': n,
+                                         'selector': ['pm-%s-0' % n, 'pm-%s-1' % n]}
+                                        for n in ('auto', 'pool_a', 'pool_b')],
+                          'rules': []},
+              'dns': {}}
+    for name, doc in (('published.json', published), ('rules.json', BUDGET_RULES),
+                      ('device.json', device), ('active.json', active),
+                      ('devices.json', {'schema_version': 1, 'devices': [device]})):
+        (inbox / name).write_text(json.dumps(doc, separators=(',', ':')) + '\n')
+    plan = subprocess.run(
+        [REAL_JQ, '-nc', '--arg', 'phase', 'prepare',
+         '--slurpfile', 'snapshot', str(inbox / 'published.json'),
+         '--slurpfile', 'active', str(inbox / 'active.json'),
+         '--slurpfile', 'rules', str(inbox / 'rules.json'),
+         '--slurpfile', 'device', str(inbox / 'device.json'),
+         '-f', str(COMMON / 'core' / 'compare.jq')],
+        capture_output=True, text=True)
+    if plan.returncode != 0:
+        return None
+    doc = json.loads(plan.stdout)
+    (inbox / 'plan.json').write_text(json.dumps(doc, separators=(',', ':')) + '\n')
+    (inbox / 'snapshot.json').write_text(
+        json.dumps(doc['snapshot'], separators=(',', ':')) + '\n')
+    return len(doc['snapshot']['nodes'])
+
+
+def sampler_calls(root):
+    path = root / 'curl.log'
+    if not path.exists():
+        return []
+    return [line.split('\t') for line in path.read_text().splitlines() if line]
+
+
+def test_sample_node_budget(c):
+    """One node path spends at most PM_NODE_BUDGET seconds of network time.
+
+    The probe lifecycle is the shipped one -- xray binds the port the rendered
+    config names, ss reads /proc, port ownership is checked against a live
+    process -- and only the answers are scripted, so a timeout, a refused dial
+    and a slow site are the real curl exit codes the sampler sees. What must
+    hold: a timeout is a failure, a site whose attempts never ran does not pass,
+    a path with an early success keeps that success, and a path whose probe
+    never started stays unmeasured instead of scoring zero.
+    """
+    # The three packaged copies are the same file; the window therefore applies
+    # identically on the phone and on the Linux device.
+    blobs = [hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in (ANDROID / 'core' / 'sample.sh', COMMON / 'core' / 'sample.sh',
+                       LINUX / 'core' / 'sample.sh')]
+    c.check('budget/copies-identical', len(set(blobs)) == 1, blobs)
+    sample = ANDROID / 'core' / 'sample.sh'
+
+    # 1. A node that cannot be dialled ends in its own window: one request, no
+    #    download, no country probe and no site attempt, still a measured row.
+    root = c.root / 'unreachable'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': {'rc': 7, 'delay': 0.05}},
+                     {'PM_NODE_BUDGET': '20'})
+    r, wall = run_sampler(root, env, sample)
+    c.check('budget/dead-exit', r.returncode == 0, r.stderr[-300:])
+    row = json.loads((root / 'out' / 'measurements.json').read_text())[0]
+    calls = sampler_calls(root)
+    c.check('budget/dead-fast', len(calls) == 1, calls)
+    c.check('budget/dead-measured', row['measured'] is True, row)
+    c.check('budget/dead-ineligible', row['eligible'] is False, row)
+    c.check('budget/dead-no-site-pass',
+            all(v is False for v in row['sites'].values()) and
+            all(v == 0 for v in row['site_attempts'].values()), row)
+    c.check('budget/dead-wall', wall < 20, wall)
+
+    # 2. Every answer is slower than the latency ceiling: the 6 s window is
+    #    spent on the 5 s latency ceiling plus what is left, no request outlives
+    #    the window and nothing passes.
+    root = c.root / 'timeout'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': {'code': 200, 'delay': 9}},
+                     {'PM_NODE_BUDGET': '6'})
+    r, wall = run_sampler(root, env, sample)
+    calls = sampler_calls(root)
+    row = json.loads((root / 'out' / 'measurements.json').read_text())[0]
+    c.check('budget/timeout-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/timeout-ceiling',
+            all(float(lim) <= 5.0 for lim, _ in calls) and
+            all(float(lim) <= 6.0 for lim, _ in calls), calls)
+    c.check('budget/timeout-wall', wall <= 6 + 3, wall)
+    c.check('budget/timeout-fails',
+            row['latency_successes'] == 0 and row['download_successes'] == 0 and
+            row['eligible'] is False and row['rtt'] is None, row)
+    c.check('budget/timeout-measured', row['measured'] is True, row)
+    c.check('budget/timeout-no-site-pass',
+            all(v is False for v in row['sites'].values()), row)
+    c.check('budget/timeout-scheduled',
+            sum(float(lim) for lim, _ in calls) <= 6.0 + 0.05, calls)
+
+    # 2b. A spent window is zero seconds, never "no deadline": a 2 s path
+    #     window under the 5 s latency ceiling issues one request cut to 2 s
+    #     and then stops. A deadline that has passed must not read as unbounded
+    #     and spend another full ceiling past the path's own window.
+    root = c.root / 'spent'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': {'code': 200, 'delay': 9}},
+                     {'PM_NODE_BUDGET': '2'})
+    r, wall = run_sampler(root, env, sample)
+    calls = sampler_calls(root)
+    c.check('budget/spent-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/spent-calls',
+            len(calls) == 1 and float(calls[0][0]) <= 2.0, calls)
+    c.check('budget/spent-wall', wall <= 2 + 3, wall)
+    c.check('budget/spent-row',
+            json.loads((root / 'out' / 'measurements.json').read_text())[0]['measured'] is True,
+            (root / 'out' / 'measurements.json').read_text()[-200:])
+
+    # 3. Latency answers, downloads time out: the successes already recorded
+    #    still count (reliability > 0) while the node stays ineligible.
+    root = c.root / 'partial'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': SAMPLE_FAST,
+                      'rules': [{'match': 'down.test', 'code': 200, 'delay': 9},
+                                {'match': 'trace.test', 'code': 200, 'delay': 0.02},
+                                {'match': 'sitea.test', 'code': 204, 'delay': 0.02},
+                                {'match': 'siteb.test', 'code': 200, 'delay': 0.02}]},
+                     {'PM_NODE_BUDGET': '9'})
+    r, wall = run_sampler(root, env, sample)
+    row = json.loads((root / 'out' / 'measurements.json').read_text())[0]
+    c.check('budget/partial-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/partial-success-scored',
+            row['latency_successes'] == 3 and row['reliability'] > 0, row)
+    c.check('budget/partial-ineligible',
+            row['download_successes'] == 0 and row['eligible'] is False, row)
+    c.check('budget/partial-wall', wall <= 9 + 3, wall)
+    c.check('budget/partial-no-site-pass',
+            all(v is False for v in row['sites'].values()) and
+            all(v == 0 for v in row['site_attempts'].values()), row)
+
+    # 4. A site whose attempts were cut short has not answered: fewer than the
+    #    required successes is a failure, never a pass, and the country the
+    #    path did report is kept.
+    root = c.root / 'sitecut'
+    one_pool = dict(SAMPLE_RULES,
+                    pools=[SAMPLE_RULES['pools'][0]])
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': SAMPLE_FAST,
+                      'rules': [SAMPLE_ANSWERS[0],
+                                {'match': 'trace.test', 'code': 200, 'delay': 0.4,
+                                 'body': 'ip=192.0.2.9\nloc=DE\n'},
+                                {'match': 'sitea.test', 'code': 204, 'delay': 5}]},
+                     {'PM_NODE_BUDGET': '3'}, rules=one_pool)
+    r, wall = run_sampler(root, env, sample)
+    row = json.loads((root / 'out' / 'measurements.json').read_text())[0]
+    c.check('budget/sitecut-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/sitecut-unknown-fails',
+            row['sites']['site_a'] is False and row['http']['site_a'] == '000', row)
+    c.check('budget/sitecut-attempts-bounded',
+            row['site_attempts']['site_a'] <= 2 and
+            row['site_successes']['site_a'] < 2, row)
+    c.check('budget/sitecut-country', row['country'] == 'DE', row)
+
+    # 5. A probe that cannot start at all is an unmeasured row, not a zero row:
+    #    the comparison refuses it instead of reading it as a score of zero.
+    root = c.root / 'unmeasured'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': SAMPLE_FAST}, {'PM_NODE_BUDGET': '20'})
+    env['XRAY'] = '/bin/false'
+    r, wall = run_sampler(root, env, sample)
+    rowsdoc = json.loads((root / 'out' / 'measurements.json').read_text())
+    c.check('budget/unmeasured-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/unmeasured-marked', rowsdoc[0]['measured'] is False, rowsdoc)
+    plan = {'snapshot': sample_snapshot([budget_node('n0', '192.0.2.1')]),
+            'pools': [{'rule': dict(SAMPLE_RULES['pools'][0], match={}),
+                       'old': [], 'new': []}]}
+    decided = subprocess.run(
+        [REAL_JQ, '-nc', '--arg', 'phase', 'decide', '--slurpfile', 'plan',
+         '/dev/stdin', '--slurpfile', 'measurements',
+         str(root / 'out' / 'measurements.json'),
+         '-f', str(COMMON / 'core' / 'compare.jq')],
+        input=json.dumps(plan), capture_output=True, text=True)
+    c.check('budget/unmeasured-refused', decided.returncode != 0 and
+            'incomplete comparison' in decided.stderr, decided.stderr[-200:])
+
+    # 6. The shard's slice of the port window is honoured, so parallel shards
+    #    cannot bind each other's ports.
+    root = c.root / 'window'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1'),
+                            budget_node('n1', '192.0.2.2')],
+                     {'default': SAMPLE_FAST, 'rules': SAMPLE_ANSWERS},
+                     {'PM_NODE_BUDGET': '20', 'SAMPLE_PORT_WINDOW_START': '18300',
+                      'SAMPLE_PORT_WINDOW_END': '18340'})
+    r, wall = run_sampler(root, env, sample)
+    ports = [json.loads(line)['inbounds'][0]['port']
+             for line in (root / 'xray.log').read_text().splitlines() if line]
+    c.check('budget/window-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/window-ports',
+            ports and all(18300 <= p < 18340 for p in ports), ports)
+
+    # 7. Three stalled nodes cost their own windows and not the batch: the wall
+    #    clock stays near n*budget, which is what makes 256 candidates over
+    #    four shards fit the caller's 3600 s budget.
+    root = c.root / 'bounded'
+    env = sample_lab(root, [budget_node('n%d' % i, '192.0.2.%d' % (i + 1))
+                            for i in range(3)],
+                     {'default': {'code': 200, 'delay': 9}},
+                     {'PM_NODE_BUDGET': '4'})
+    r, wall = run_sampler(root, env, sample)
+    doc = json.loads((root / 'out' / 'measurements.json').read_text())
+    c.check('budget/bounded-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/bounded-wall', wall <= 3 * (4 + 2), wall)
+    c.check('budget/bounded-rows',
+            len(doc) == 3 and all(m['measured'] is True for m in doc), doc)
+
+    # 8. The 256-candidate ceiling the window is sized for, checked against the
+    #    packaged validator: 256 nodes validate, 257 do not.
+    nodes = [budget_node('m%d' % i, '192.0.2.%d' % (i % 250 + 1))
+             for i in range(256)]
+    snap = c.root / 'snapshot-256.json'
+    snap.write_text(json.dumps(sample_snapshot(nodes), separators=(',', ':')) + '\n')
+    r = subprocess.run(
+        ['sh', str(c.bundle / 'core' / 'validate.sh'), 'snapshot', str(snap)],
+        capture_output=True, text=True)
+    c.check('budget/schema-256', r.returncode == 0, (r.stdout + r.stderr)[-300:])
+    nodes.append(budget_node('m256', '192.0.2.9'))
+    snap.write_text(json.dumps(sample_snapshot(nodes), separators=(',', ':')) + '\n')
+    r = subprocess.run(
+        ['sh', str(c.bundle / 'core' / 'validate.sh'), 'snapshot', str(snap)],
+        capture_output=True, text=True)
+    c.check('budget/schema-257-refused', r.returncode != 0 and
+            'max-items' in (r.stdout + r.stderr), (r.stdout + r.stderr)[-300:])
+
+    # 9. Three path groups plus the old members. The union snapshot's
+    #    de-duplicated path count, not the subscribed node count, is what the
+    #    batch has to pay for: 16 nodes become 54 paths, ceil(54/4) = 14 on the
+    #    heaviest shard, and a 200 s batch leaves (200-10)/14 - 2 = 11 s per
+    #    path -- short of the 60 s cap, so the batch really does shrink it.
+    root = c.root / 'union'
+    paths = union_inbox(root, 16)
+    c.check('budget/union-built', paths == 54, paths)
+    env = sample_env(root, {'default': {'code': 200, 'delay': 9}},
+                     {'PM_SAMPLE_BUDGET': '200', 'XRAY': '/bin/false'})
+    r, wall = run_sampler(root, env, sample,
+                          args=['--device', 'd1', '--health-port', '1', '--shard', '0/4'])
+    c.check('budget/union-window',
+            'path-window=11 paths=54 shard-paths=14 batch=200' in r.stderr,
+            r.stderr[-400:])
+
+    # 9b. The floor is one standard latency request: the same plan in a 100 s
+    #     batch would pay (100-10)/14 - 2 = 4 s, below the 5 s ceiling, so the
+    #     run is refused instead of probing under terms the design does not
+    #     describe.
+    root = c.root / 'union-floor'
+    union_inbox(root, 16)
+    env = sample_env(root, {'default': {'code': 200, 'delay': 9}},
+                     {'PM_SAMPLE_BUDGET': '100', 'XRAY': '/bin/false'})
+    r, wall = run_sampler(root, env, sample,
+                          args=['--device', 'd1', '--health-port', '1', '--shard', '0/4'])
+    c.check('budget/union-floor-refused',
+            r.returncode != 0 and 'budget-too-small' in r.stderr, r.stderr[-300:])
+
+    # 10. The case that blocked the review: 256 subscribed nodes over three
+    #     path groups plus the old members is 774 de-duplicated paths, so the
+    #     heaviest of four shards holds ceil(774/4) = 194 paths and a 3600 s
+    #     batch pays (3600-10)/194 - 2 = 16 s each: 194*(16+2) = 3492 s, where
+    #     the 60 s cap would have cost 194*62 = 12028 s. The window is printed
+    #     before any port is taken, so this needs no probe.
+    root = c.root / 'union-scale'
+    paths = union_inbox(root, 256)
+    c.check('budget/union-scale-built', paths == 774, paths)
+    env = sample_env(root, {'default': {'code': 200, 'delay': 9}},
+                     {'PM_SAMPLE_BUDGET': '3600',
+                      'XRAY': '/bin/false', 'SS': '/bin/false'})
+    r, wall = run_sampler(root, env, sample,
+                          args=['--device', 'd1', '--health-port', '1', '--shard', '0/4'])
+    c.check('budget/union-scale-window',
+            'path-window=16 paths=774 shard-paths=194 batch=3600' in r.stderr,
+            r.stderr[-400:])
+    c.check('budget/union-scale-no-window',
+            r.returncode != 0 and 'port-window-unavailable' in r.stderr, r.stderr[-300:])
+
+    # 11. A batch that cannot pay for even one standard latency request per
+    #     path is refused instead of sampled under terms the design does not
+    #     describe.
+    root = c.root / 'union-tiny'
+    union_inbox(root, 16)
+    env = sample_env(root, {'default': {'code': 200, 'delay': 9}},
+                     {'PM_SAMPLE_BUDGET': '20', 'XRAY': '/bin/false'})
+    r, wall = run_sampler(root, env, sample,
+                          args=['--device', 'd1', '--health-port', '1', '--shard', '0/4'])
+    c.check('budget/too-small-refused',
+            r.returncode != 0 and 'budget-too-small' in r.stderr, r.stderr[-300:])
+
+    # 12. A device slower than the reserves reaches the batch window: what a
+    #     cut path gathered is not reported as measured, and the rest of the
+    #     batch stays unmeasured, so the comparison refuses the run instead of
+    #     scoring a half-measured path.
+    root = c.root / 'batchcut'
+    env = sample_lab(root, [budget_node('n%d' % i, '192.0.2.%d' % (i + 1)) for i in range(4)],
+                     {'default': {'code': 200, 'delay': 9}},
+                     {'PM_SAMPLE_BUDGET': '8', 'PM_LATENCY_TIMEOUT': '2',
+                      'PM_BATCH_MARGIN': '0', 'PM_PATH_OVERHEAD': '0'})
+    env = sample_clock(root, env)
+    r, wall = run_sampler(root, env, sample)
+    doc = json.loads((root / 'out' / 'measurements.json').read_text())
+    c.check('budget/batch-cut-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/batch-cut-token', 'batch-window-cut' in r.stderr, r.stderr[-300:])
+    c.check('budget/batch-cut-unmeasured',
+            any(m['measured'] is False for m in doc) and
+            sum(1 for m in doc if m['measured'] is True) < len(doc), doc)
+
+    # 13. The packaged defaults, with no PM_* set at all: one path gets the
+    #     60 s window and the 5/10/5/5 s per-request ceilings, and a node that
+    #     answers every probe is measured completely -- three latency answers,
+    #     both download rounds, the country lookup, every required site attempt
+    #     -- in nine curl processes, none of them outliving its own cap.
+    root = c.root / 'defaults'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': SAMPLE_FAST, 'rules': SAMPLE_ANSWERS}, {})
+    r, wall = run_sampler(root, env, sample)
+    row = json.loads((root / 'out' / 'measurements.json').read_text())[0]
+    calls = sampler_calls(root)
+    c.check('budget/default-window',
+            'path-window=60 paths=1 shard-paths=1 batch=0' in r.stderr,
+            r.stderr[-400:])
+    c.check('budget/default-exit', r.returncode == 0, r.stderr[-300:])
+    c.check('budget/default-latency-cap',
+            len([1 for lim, url in calls if 'lat.test' in url]) == 3 and
+            all(float(lim) == 5.0 for lim, url in calls if 'lat.test' in url), calls)
+    c.check('budget/default-download-cap',
+            len([1 for lim, url in calls if 'down.test' in url]) == 2 and
+            all(float(lim) == 10.0 for lim, url in calls if 'down.test' in url), calls)
+    c.check('budget/default-country-cap',
+            [float(lim) for lim, url in calls if 'trace.test' in url] == [5.0], calls)
+    c.check('budget/default-site-cap',
+            [float(lim) for lim, url in calls if 'sitea.test' in url] == [5.0, 5.0] and
+            [float(lim) for lim, url in calls if 'siteb.test' in url] == [5.0], calls)
+    c.check('budget/default-curl-count', len(calls) == 9, calls)
+    c.check('budget/default-complete',
+            row['measured'] is True and row['eligible'] is True and
+            row['country'] == 'DE' and row['latency_successes'] == 3 and
+            row['download_successes'] == 2 and row['rtt'] is not None and
+            row['speed'] is not None and
+            all(v is True for v in row['sites'].values()) and
+            row['site_attempts'] == {'site_a': 2, 'site_b': 1} and
+            row['site_successes'] == {'site_a': 2, 'site_b': 1}, row)
+    c.check('budget/default-wall', wall < 20, wall)
+
+    # 14. A generous batch never raises the window above the 60 s cap.
+    root = c.root / 'defaults-cap'
+    env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                     {'default': SAMPLE_FAST}, {'PM_SAMPLE_BUDGET': '3600',
+                                                'XRAY': '/bin/false'})
+    r, wall = run_sampler(root, env, sample)
+    c.check('budget/default-cap-holds',
+            'path-window=60 paths=1 shard-paths=1 batch=3600' in r.stderr,
+            r.stderr[-400:])
+
+    # 15. The platform hook starts the packaged sampler with the packaged
+    #     defaults even when the shell that runs it still carries an old
+    #     session's tuning: PM_NODE_BUDGET=3 and 1 s ceilings from a previous
+    #     version must not replace the 60 s / 5 s / 10 s terms. The sampler is
+    #     the real file from the package tree, reached through V11_PKG_ROOT.
+    root = c.root / 'hook-defaults'
+    lab = root / 'lab'
+    paths = union_inbox(lab, 1)      # one node, one work tree, path count
+    c.check('budget/hook-lab', paths is not None and paths >= 1, paths)
+    env = sample_env(root, {'default': SAMPLE_FAST, 'rules': SAMPLE_ANSWERS}, {
+        'PM_NODE_BUDGET': '3', 'PM_LATENCY_TIMEOUT': '1',
+        'PM_DOWNLOAD_TIMEOUT': '1', 'PM_COUNTRY_TIMEOUT': '1',
+        'PM_SITE_TIMEOUT': '1', 'PM_PATH_OVERHEAD': '0', 'PM_BATCH_MARGIN': '0',
+        'V11_SAMPLE_BUDGET': '3600', 'V11_SAMPLE_SHARDS': '1',
+    })
+    pkg = root / 'pkg'
+    shutil.copytree(COMMON / 'core', pkg / 'core')
+    shutil.copytree(COMMON / 'schema', pkg / 'schema')
+    env.update({
+        'JQ_BIN': REAL_JQ, 'V11_PKG_ROOT': str(pkg),
+        'V11_STATE_DIR': str(root / 'state'),
+        'V11_DEVICE_ID': 'd1', 'V11_HEALTH_PORT': '1',
+        'V11_BUSYBOX_BIN': REAL_BUSYBOX, 'ANDROID_SH': 'sh',
+        'V11_XRAY_BIN': env['XRAY'], 'V11_CURL_BIN': env['CURL'],
+        'V11_SS_BIN': env['SS'],
+        'SAMPLE_PORT_WINDOW_START': '18300', 'SAMPLE_PORT_WINDOW_END': '18340',
+    })
+    (root / 'state').mkdir(mode=0o700)
+    out = root / 'hook-ranked.json'
+    script = '. %s; platform_measure %s %s' % (
+        shlex.quote(str(ANDROID / 'platform' / 'android' / 'v11-hooks.sh')),
+        shlex.quote(str(lab / 'inbox')), shlex.quote(str(out)))
+    r = subprocess.run(['sh', '-c', script], env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True, timeout=180)
+    c.check('budget/hook-defaults-exit', r.returncode == 0,
+            (r.stdout + r.stderr)[-500:])
+    hcalls = sampler_calls(root)
+    hlat = [float(lim) for lim, url in hcalls if 'lat.test' in url]
+    hdown = [float(lim) for lim, url in hcalls if 'down.test' in url]
+    hsite = [float(lim) for lim, url in hcalls
+             if 'sitea.test' in url or 'siteb.test' in url]
+    c.check('budget/hook-defaults-latency', hlat and all(v == 5.0 for v in hlat),
+            hcalls)
+    c.check('budget/hook-defaults-download', hdown and all(v == 10.0 for v in hdown),
+            hcalls)
+    c.check('budget/hook-defaults-site', hsite and all(v == 5.0 for v in hsite),
+            hcalls)
+    ranked = json.loads(out.read_text()) if out.is_file() else []
+    c.check('budget/hook-defaults-ranked',
+            len(ranked) == paths and all(row.get('eligible') is True for row in ranked),
+            ranked)
+
+    # 9. The phone runs the sampler under its own shell: the packaged busybox
+    #    asks the same questions and gets the same row.
+    bb = shutil.which('busybox') or REAL_BUSYBOX
+    if bb and os.access(str(bb), os.X_OK):
+        root = c.root / 'busybox'
+        env = sample_lab(root, [budget_node('n0', '192.0.2.1')],
+                         {'default': SAMPLE_FAST, 'rules': SAMPLE_ANSWERS},
+                         {'PM_NODE_BUDGET': '20'})
+        r, wall = run_sampler(root, env, sample, shell=[str(bb), 'sh'])
+        row = json.loads((root / 'out' / 'measurements.json').read_text())[0]
+        c.check('budget/busybox-exit', r.returncode == 0, r.stderr[-300:])
+        c.check('budget/busybox-row',
+                row['eligible'] is True and row['country'] == 'DE' and
+                all(v is True for v in row['sites'].values()), row)
+    else:
+        print('    busybox not available: the packaged shell path is not covered')
+
+
 def test_measure_sharded(c):
     """Parallel shards: own trees, disjoint windows, merged by snapshot order.
 
@@ -2136,7 +2986,7 @@ def test_device_measurement(c):
     c.check('measure/args-device', '--device %s' % c.device in args, args)
     c.check('measure/args-health', '--health-port %d' % c.health_port in args, args)
     c.check('measure/args-state', '--state ' in args, args)
-    c.check('measure/args-work', '--inbox ' in args and '/work-' in args, args)
+    c.check('measure/args-work', '--inbox ' in args and '/compare' in args, args)
 
     applied_before = (c.state / 'applied.json').read_bytes()
     stat_before = c.xray_stat()
@@ -2159,25 +3009,6 @@ def test_device_measurement(c):
     c.check('measure/fail-no-generation',
            sorted(p.name for p in (c.state / 'generations').iterdir()) == gens_before)
 
-
-def test_health_degraded(c):
-    r = c.install()
-    c.check('degraded/install', r.returncode == 0, r.stderr[-300:])
-    blocked = {
-        'name': 'claude', 'enabled': True,
-        'site': {'url': 'https://claude.example/', 'codes': [200]},
-        'take': 1, 'domains': ['domain:claude.example'], 'empty_policy': 'block'
-    }
-    src = c.make_source(pools=[blocked])
-    c.publish(src)
-    r = c.apply(env_extra={'FAKE_CURL_CODE': '204'})
-    c.check('degraded/exit', r.returncode == 0, (r.stdout + r.stderr)[-500:])
-    applied = json.loads((c.state / 'applied.json').read_text())
-    c.check('degraded/result', applied.get('result') == 'applied-degraded', applied)
-    evidence = c.state / 'diagnostics' / 'health-last.log'
-    text = evidence.read_text() if evidence.exists() else ''
-    c.check('degraded/evidence', 'SITE claude mode=blocked' in text and
-            'status=empty' in text and 'MEMBER ' in text, text[-400:])
 
 
 def test_verify_failure(c):
@@ -2297,7 +3128,6 @@ def test_upgrade(c):
     r = c.install()
     c.check('upg/install', r.returncode == 0, r.stderr[-300:])
     target = c.prefix / 'lib' / 'json.sh'
-    original = target.read_bytes()
     (c.bundle / 'lib' / 'json.sh').write_text(target.read_text() + '\n# upgraded\n')
     (c.bundle / 'VERSION').write_text('1.2.0\n')
     regen_manifest(c.bundle)
@@ -2330,6 +3160,164 @@ def test_upgrade_remove_drift(c):
     c.check('upgd/restored', victim.read_bytes() == original)
     c.check('upgd/state-kept', (c.prefix / 'device-id').read_bytes() == before_state)
     c.check('upgd/version', (c.prefix / 'VERSION').read_text().strip() == '1.2.0')
+
+
+def test_upgrade_legacy_baseline(c):
+    """Upgrade from a 1.1.1-shaped installation with the NEW bundle's upgrade
+    entry: the legacy core/check-pools.sh and its row are removed, bundled
+    docs/metadata follow the new bundle, and an old android.conf carrying the
+    retired network-health keys keeps working."""
+    old = c.bundle / 'core' / 'check-pools.sh'
+    old.write_text('#!/system/bin/sh\n# legacy health helper\n')
+    old.chmod(0o755)
+    (c.bundle / 'VERSION').write_text('1.1.1\n')
+    regen_manifest(c.bundle)
+    c.conf.write_text(c.conf.read_text() +
+                      'HEALTH_TIMEOUT=60\nAPPLY_SETTLE_SECONDS=10\n'
+                      'HEALTH_EXTERNAL_EVERY=300\n')
+    c.conf.chmod(0o600)
+    r = c.install()
+    c.check('leg/install', r.returncode == 0, r.stderr[-400:])
+    old_conf = (c.prefix / 'config' / 'android.conf').read_bytes()
+    installed = c.prefix / 'core' / 'check-pools.sh'
+    c.check('leg/installed', installed.is_file())
+    old.unlink()
+    (c.bundle / 'VERSION').write_text('1.2.0\n')
+    (c.bundle / 'docs' / 'README.md').write_text(
+        (c.bundle / 'docs' / 'README.md').read_text() + '\n# 1.2.0 docs\n')
+    regen_manifest(c.bundle)
+    r = c.upgrade()
+    c.check('leg/exit', r.returncode == 0, r.stderr[-500:])
+    c.check('leg/removed', not installed.exists())
+    c.check('leg/reported', 'removed obsolete payload core/check-pools.sh' in r.stderr,
+            r.stderr[-500:])
+    c.check('leg/no-row', str(installed) not in manifest_rows(c))
+    c.check('leg/version', (c.prefix / 'VERSION').read_text().strip() == '1.2.0')
+    c.check('leg/docs', (c.prefix / 'docs' / 'README.md').read_text().endswith('# 1.2.0 docs\n'))
+    c.check('leg/manifest-synced',
+            (c.prefix / 'MANIFEST.sha256').read_bytes() ==
+            (c.bundle / 'MANIFEST.sha256').read_bytes())
+    c.check('leg/conf-kept', (c.prefix / 'config' / 'android.conf').read_bytes() == old_conf)
+    s = c.status()
+    c.check('leg/status-old-conf', s.returncode == 0 and
+            (('version=1.2.0' in s.stdout) or ('"version": "1.2.0"' in s.stdout)),
+            (s.stdout + s.stderr)[-400:])
+
+
+def test_upgrade_keeps_changed_obsolete(c):
+    """A changed obsolete file is kept, reported and still recorded."""
+    old = c.bundle / 'core' / 'check-pools.sh'
+    old.write_text('#!/system/bin/sh\n# legacy health helper\n')
+    old.chmod(0o755)
+    (c.bundle / 'VERSION').write_text('1.1.1\n')
+    regen_manifest(c.bundle)
+    r = c.install()
+    c.check('chg/install', r.returncode == 0, r.stderr[-400:])
+    installed = c.prefix / 'core' / 'check-pools.sh'
+    installed.write_text(installed.read_text() + '# operator edit\n')
+    kept = installed.read_bytes()
+    old.unlink()
+    (c.bundle / 'VERSION').write_text('1.2.0\n')
+    regen_manifest(c.bundle)
+    r = c.upgrade()
+    c.check('chg/exit', r.returncode == 0, r.stderr[-500:])
+    c.check('chg/kept', installed.is_file() and installed.read_bytes() == kept)
+    c.check('chg/reported', 'kept changed obsolete file: core/check-pools.sh' in r.stderr,
+            r.stderr[-500:])
+    c.check('chg/row-kept', str(installed) in manifest_rows(c))
+
+
+def test_upgrade_rollback_obsolete(c):
+    """A failed upgrade restores the deleted obsolete file and the pre-upgrade
+    record and leaves a rolled-back journal."""
+    old = c.bundle / 'core' / 'check-pools.sh'
+    old.write_text('#!/system/bin/sh\n# legacy health helper\n')
+    old.chmod(0o755)
+    (c.bundle / 'VERSION').write_text('1.1.1\n')
+    regen_manifest(c.bundle)
+    r = c.install()
+    c.check('rbo/install', r.returncode == 0, r.stderr[-400:])
+    installed = c.prefix / 'core' / 'check-pools.sh'
+    original = installed.read_bytes()
+    json_sh = c.prefix / 'lib' / 'json.sh'
+    json_original = json_sh.read_bytes()
+    old.unlink()
+    (c.bundle / 'VERSION').write_text('1.2.0\n')
+    (c.bundle / 'lib' / 'json.sh').write_text(
+        (c.bundle / 'lib' / 'json.sh').read_text() + '\n# new version\n')
+    regen_manifest(c.bundle)
+    r = c.upgrade(fault='after-replace')
+    c.check('rbo/exit', r.returncode == 2, r.stderr[-500:])
+    c.check('rbo/obsolete-restored', installed.is_file() and
+            installed.read_bytes() == original)
+    c.check('rbo/json-restored', json_sh.read_bytes() == json_original)
+    c.check('rbo/version-restored', (c.prefix / 'VERSION').read_text().strip() == '1.1.1')
+    rows = manifest_rows(c)
+    row = rows.get(str(installed))
+    c.check('rbo/row-restored', row is not None and
+            row[0] == hashlib.sha256(installed.read_bytes()).hexdigest() and
+            row[1] == '755' and row[3] ==
+            (c.state / 'install-id').read_text().strip(), str(row))
+    c.check('rbo/journal',
+            json.loads((c.state / 'upgrade.json').read_text()).get('phase') == 'rolled-back')
+    r = c.upgrade()
+    c.check('rbo/retry', r.returncode == 0, r.stderr[-500:])
+    c.check('rbo/retry-removed', not installed.exists())
+
+
+def test_upgrade_rollback_unconfirmed(c):
+    """Exit 3 keeps the backup and records and does not claim a restore."""
+    r = c.install()
+    c.check('rbu/install', r.returncode == 0, r.stderr[-400:])
+    (c.bundle / 'VERSION').write_text('1.2.0\n')
+    (c.bundle / 'lib' / 'json.sh').write_text(
+        (c.bundle / 'lib' / 'json.sh').read_text() + '\n# new version\n')
+    regen_manifest(c.bundle)
+    r = c.upgrade(fault='rollback')
+    c.check('rbu/exit', r.returncode == 3, r.stderr[-500:])
+    c.check('rbu/journal',
+            json.loads((c.state / 'upgrade.json').read_text()).get('phase') == 'rollback-unconfirmed')
+    c.check('rbu/not-restored',
+            (c.prefix / 'lib' / 'json.sh').read_text().endswith('# new version\n'))
+    tokens = list((c.state / 'upgrade-backup').iterdir())
+    c.check('rbu/backup-kept', len(tokens) == 1 and
+            (tokens[0] / 'manifest.before').is_file() and
+            (tokens[0] / 'installed.before').is_file() and
+            (tokens[0] / 'tree' / 'lib' / 'json.sh').is_file())
+
+
+def test_upgrade_replace_race(c):
+    """Upgrade re-proves each target immediately before the swap."""
+    r = c.install()
+    c.check('urr/install', r.returncode == 0, r.stderr[-300:])
+    version = c.prefix / 'VERSION'
+    original = version.read_bytes()
+    (c.bundle / 'VERSION').write_text('1.2.9\n')
+    regen_manifest(c.bundle)
+    r = c.upgrade(fault='before-replace')
+    c.check('urr/exit', r.returncode == 2, r.stderr[-300:])
+    c.check('urr/message', 'identity changed since the upgrade check' in r.stderr,
+            r.stderr[-400:])
+    c.check('urr/restored', version.read_bytes() == original)
+
+
+def test_upgrade_unrecorded_refused(c):
+    """An identical but unrecorded target is never adopted by upgrade."""
+    r = c.install()
+    c.check('uur/install', r.returncode == 0, r.stderr[-300:])
+    manifest = c.state / 'installed.manifest'
+    rows = [line for line in manifest.read_text().splitlines()
+            if line.split(' ')[2] != str(c.prefix / 'lib' / 'json.sh')]
+    manifest.write_text('\n'.join(rows) + '\n')
+    manifest.chmod(0o600)
+    before = (c.prefix / 'VERSION').read_bytes()
+    (c.bundle / 'VERSION').write_text('1.2.0\n')
+    regen_manifest(c.bundle)
+    r = c.upgrade()
+    c.check('uur/exit', r.returncode == 1, r.stderr[-400:])
+    c.check('uur/message', 'refusing to overwrite an unrecorded path' in r.stderr,
+            r.stderr[-400:])
+    c.check('uur/untouched', (c.prefix / 'VERSION').read_bytes() == before)
 
 
 def test_firewall_restart_gate(c):
@@ -2406,10 +3394,11 @@ def test_firewall_readonly(c):
     c.check('fwro/status-no-ensure', len(c.fw_calls('ensure')) == n_ensure, c.fw_log())
     c.check('fwro/status-state-unchanged', c.fw_state() == 'FW drift:iprule-4')
     c.check('fwro/status-no-attention', not (c.state / 'attention').exists())
-    # A bare health hook (what a lock-free reader may call) never repairs.
-    h = c.hook_call('platform_healthy "$G"')
-    c.check('fwro/healthy', h.returncode == 0, (h.stdout + h.stderr)[-300:])
-    c.check('fwro/healthy-no-ensure', len(c.fw_calls('ensure')) == n_ensure, c.fw_log())
+    # A bare run-generation hook (what a lock-free reader may call) never
+    # repairs the plane.
+    h = c.hook_call('platform_verify "$G"')
+    c.check('fwro/verify', h.returncode == 0, (h.stdout + h.stderr)[-300:])
+    c.check('fwro/verify-no-ensure', len(c.fw_calls('ensure')) == n_ensure, c.fw_log())
 
 
 def test_firewall_idempotent(c):
@@ -2482,7 +3471,6 @@ def test_guard_repair_guards(c):
     r = c.apply()
     c.check('grg/apply', r.returncode == 0, (r.stdout + r.stderr)[-600:])
     pid = int(c.xray_stat()['pid'])
-    before = tree_snapshot(c.state)
 
     # Frozen: the engine refuses with 10 before anything is read or written.
     (c.state / 'freeze').write_text('operator\n')
@@ -3815,21 +4803,6 @@ def test_firewall_drift_scope(c):
     c.fw_variant(None)
 
 
-def _health_cache(c):
-    p = c.state / 'health-external'
-    if not p.exists():
-        return {}
-    return dict(line.split('=', 1) for line in p.read_text().splitlines() if '=' in line)
-
-
-def _set_health_cache(c, **fields):
-    p = c.state / 'health-external'
-    data = _health_cache(c)
-    data.update({k: str(v) for k, v in fields.items()})
-    order = ('gen', 'next', 'delay', 'last')
-    p.write_text('\n'.join('%s=%s' % (k, data.get(k, '')) for k in order) + '\n')
-    p.chmod(0o600)
-
 
 def test_guard_single_capture(c):
     """One tick reads the kernel once. `--check-owned` publishes the capture it
@@ -3952,91 +4925,16 @@ def test_guard_owned_fail_closed(c):
     c.fw_variant(None)
 
 
-def test_health_external_sampling(c):
-    """The local run proof stays on every tick; the external 204 follows
-    HEALTH_EXTERNAL_EVERY, backs off 60/120/300 s and resets on success."""
-    r = c.install()
-    c.check('hxs/install', r.returncode == 0, r.stderr[-400:])
-    c.publish(c.make_source())
-    r = c.apply()
-    c.check('hxs/apply', r.returncode == 0, (r.stdout + r.stderr)[-600:])
-    curl_log = c.root / 'curl.log'
-    env = {'V11_TEST_CURL_LOG': str(curl_log)}
-    c.set_conf(HEALTH_EXTERNAL_EVERY='300')
-    g1 = c.guard(env_extra=env)
-    c.check('hxs/t1-exit', g1.returncode == 0, g1.stderr[-300:])
-    c.check('hxs/t1-probe', c.curl_probes() == 1, str(c.curl_probes()))
-    cache = _health_cache(c)
-    c.check('hxs/cache-ok', cache.get('last') == 'ok' and cache.get('delay') == '0', str(cache))
-    g2 = c.guard(env_extra=env)
-    c.check('hxs/t2-exit', g2.returncode == 0, g2.stderr[-300:])
-    c.check('hxs/t2-no-probe', c.curl_probes() == 1, str(c.curl_probes()))
-
-    # The local proof is not sampled: a dead process is noticed on the tick that
-    # would not have probed, and repaired.
-    pid = int(c.xray_stat()['pid'])
-    os.kill(pid, 9)
-    c.check('hxs/dead', c.wait_gone(pid), 'process did not exit')
-    g3 = c.guard(env_extra=env)
-    c.check('hxs/t3-local-proof', int(c.xray_stat()['pid']) != pid, str(c.xray_stat()))
-    c.check('hxs/t3-no-extra-probe', c.curl_probes() == 1, str(c.curl_probes()))
-
-    # Failures back off 60 -> 120 -> 300 s and stay capped at 300.
-    for step, want in enumerate(('60', '120', '300', '300'), start=1):
-        tag = 'b%d' % step
-        _set_health_cache(c, next=0, last='fail')
-        h = c.hook_call('platform_health "$G"', env_extra={
-            'V11_HEALTH_SAMPLE': '1', 'V11_HEALTH_EXTERNAL_EVERY': '300',
-            'FAKE_CURL_CODE': '000'})
-        c.check('hxs/%s-probe' % tag, h.returncode == 2, (h.stdout + h.stderr)[-200:])
-        cache = _health_cache(c)
-        c.check('hxs/%s-delay-%s' % (tag, want), cache.get('delay') == want, str(cache))
-        c.check('hxs/%s-last' % tag, cache.get('last') == 'fail', str(cache))
-        nxt = int(cache.get('next') or 0)
-        c.check('hxs/%s-next' % tag, nxt > int(time.time()), str(cache))
-        # not due: the record answers instead of probing again
-        h = c.hook_call('platform_health "$G"', env_extra={
-            'V11_HEALTH_SAMPLE': '1', 'V11_HEALTH_EXTERNAL_EVERY': '300',
-            'FAKE_CURL_CODE': '204'})
-        c.check('hxs/%s-held' % tag, h.returncode == 2, h.stdout)
-
-    # Success resets the ladder and schedules the next probe a full period out.
-    _set_health_cache(c, next=0, last='fail', delay='300')
-    h = c.hook_call('platform_health "$G"', env_extra={
-        'V11_HEALTH_SAMPLE': '1', 'V11_HEALTH_EXTERNAL_EVERY': '300',
-        'FAKE_CURL_CODE': '204'})
-    c.check('hxs/reset-ok', h.returncode == 0, (h.stdout + h.stderr)[-200:])
-    cache = _health_cache(c)
-    c.check('hxs/reset-fields', cache.get('last') == 'ok' and cache.get('delay') == '0',
-            str(cache))
-    c.check('hxs/reset-next', int(cache.get('next') or 0) >= int(time.time()) + 200,
-            str(cache))
-
-    # A new generation is not answered from the old one's record.
-    _set_health_cache(c, gen='/other/generation', next=99999999999, last='fail')
-    h = c.hook_call('platform_health "$G"', env_extra={
-        'V11_HEALTH_SAMPLE': '1', 'V11_HEALTH_EXTERNAL_EVERY': '300',
-        'FAKE_CURL_CODE': '204'})
-    c.check('hxs/gen-change-probes', h.returncode == 0, (h.stdout + h.stderr)[-200:])
-    c.check('hxs/gen-change-cache', _health_cache(c).get('last') == 'ok',
-            str(_health_cache(c)))
-
-    # A transaction path (no V11_HEALTH_SAMPLE) always probes, whatever the
-    # schedule says: its verdict decides applied vs applied-degraded.
-    _set_health_cache(c, next=99999999999, last='ok')
-    h = c.hook_call('platform_health "$G"', env_extra={'FAKE_CURL_CODE': '000'})
-    c.check('hxs/transaction-fresh', h.returncode == 1, h.stdout)
-    _set_health_cache(c, next=0, last='ok')
-
 
 def test_config_sampling_defaults(c):
-    """An older configuration (no sampling keys) keeps working with the
-    documented defaults, and a malformed value is still refused."""
+    """An older configuration (no sampling key) keeps working with the
+    documented default, retired network-health keys are ignored, and a
+    malformed value is still refused."""
     text = c.conf.read_text()
     old = c.root / 'old.conf'
     old.write_text('\n'.join(
         line for line in text.splitlines()
-        if line.split('=', 1)[0] not in ('GUARD_MANAGED_EVERY', 'HEALTH_EXTERNAL_EVERY')) + '\n')
+        if line.split('=', 1)[0] != 'GUARD_MANAGED_EVERY') + '\n')
     old.chmod(0o600)
     r = c.install(conf=old)
     c.check('cfg/old-install', r.returncode == 0, r.stderr[-500:])
@@ -4058,10 +4956,31 @@ def test_config_sampling_defaults(c):
     c.check('cfg/default-every-10', any(
         'drift: not sampled this tick' in line for line in c.pkg_fw_log()),
         str(c.pkg_fw_log()[-3:]))
-    c.check('cfg/default-health-every', c.curl_probes() == 1, str(c.curl_probes()))
+    # No network health probe runs on a guard tick any more.
+    c.check('cfg/no-health-probe', c.curl_probes() == 0, str(c.curl_probes()))
     c.fw_variant(None)
 
-    for bad in ('GUARD_MANAGED_EVERY=0', 'HEALTH_EXTERNAL_EVERY=abc'):
+    # Retired network-health keys from an older configuration are accepted
+    # (ignored), not treated as unknown keys. A fresh device is used because
+    # an installed package keeps its own configuration byte-for-byte.
+    rc = Case('config-sampling-retired')
+    try:
+        retired = rc.root / 'retired.conf'
+        retired.write_text(rc.conf.read_text() +
+                           'HEALTH_TIMEOUT=60\nAPPLY_SETTLE_SECONDS=10\n'
+                           'HEALTH_EXTERNAL_EVERY=300\n')
+        retired.chmod(0o600)
+        rr = rc.install(conf=retired)
+        c.check('cfg/retired-keys-accepted', rr.returncode == 0, rr.stderr[-300:])
+        src = rc.make_source()
+        rc.publish(src)
+        rr = rc.apply()
+        c.check('cfg/retired-keys-apply', rr.returncode == 0,
+                (rr.stdout + rr.stderr)[-300:])
+    finally:
+        rc.teardown()
+
+    for bad in ('GUARD_MANAGED_EVERY=0',):
         path = c.root / ('bad-%s.conf' % bad.split('=')[0])
         key = bad.split('=')[0]
         path.write_text('\n'.join(
@@ -4753,6 +5672,7 @@ def test_sshd_keys_retained(c):
 
 CASES = [
     ('contract-parity', test_contract_parity),
+    ('sample-node-budget', test_sample_node_budget),
     ('sync-probe-scratch', test_sync_probe_scratch),
     ('sync-probe-log', test_sync_probe_log),
     ('lock-shell-capability', test_lock_shell_capability),
@@ -4766,7 +5686,6 @@ CASES = [
     ('dry-run', test_dry_run),
     ('device-measurement', test_device_measurement),
     ('measure-sharded', test_measure_sharded),
-    ('health-degraded', test_health_degraded),
     ('verify-failure', test_verify_failure),
     ('firewall-restart-gate', test_firewall_restart_gate),
     ('firewall-guard-repair', test_firewall_guard_repair),
@@ -4793,7 +5712,6 @@ CASES = [
     ('guard-single-capture', test_guard_single_capture),
     ('guard-managed-sampled', test_guard_managed_sampled),
     ('guard-owned-fail-closed', test_guard_owned_fail_closed),
-    ('health-external-sampling', test_health_external_sampling),
     ('config-sampling-defaults', test_config_sampling_defaults),
     ('guard-repair-no-bypass', test_guard_repair_no_bypass),
     ('guard-repair', test_guard_repair),
@@ -4811,6 +5729,12 @@ CASES = [
     ('reinstall-idempotent', test_reinstall_idempotent),
     ('upgrade', test_upgrade),
     ('upgrade-remove-drift', test_upgrade_remove_drift),
+    ('upgrade-legacy-baseline', test_upgrade_legacy_baseline),
+    ('upgrade-keeps-changed-obsolete', test_upgrade_keeps_changed_obsolete),
+    ('upgrade-rollback-obsolete', test_upgrade_rollback_obsolete),
+    ('upgrade-rollback-unconfirmed', test_upgrade_rollback_unconfirmed),
+    ('upgrade-replace-race', test_upgrade_replace_race),
+    ('upgrade-unrecorded-refused', test_upgrade_unrecorded_refused),
     ('build-conventional-outbounds', test_build_conventional_outbounds),
     ('target-path-safety', test_target_path_safety),
     ('sshd-keys-retained', test_sshd_keys_retained),

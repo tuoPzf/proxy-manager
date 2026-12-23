@@ -897,7 +897,7 @@ install_body() {
     [ "$base" = present ] || [ "$no_base" = yes ] ||
         printf '%s\n' "proxy-package: base config missing; run bin/install.sh again without --no-base"
     printf 'proxy-package: start now with: %s %s\n' "$ANDROID_SH" "$BOOT_HOOK"
-    printf '%s\n' 'proxy-package: next: bin/apply.sh (apply a published bundle); bin/status.sh (health)'
+    printf '%s\n' 'proxy-package: next: bin/apply.sh (apply a published bundle); bin/status.sh (state)'
 }
 
 install_rc=0

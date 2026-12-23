@@ -9,12 +9,12 @@
 #   FAKE_VERIFY=fail           platform_verify returns 1 for every generation
 #   FAKE_VERIFY=ownership      platform_verify fails as "listener not owned"
 #   FAKE_VERIFY=attempt        platform_verify fails only for FAKE_FAIL_ATTEMPT
-#   FAKE_HEALTH=ok|degraded|fail
 #   FAKE_STOP=unconfirmed      platform_stop cannot confirm the process exited
 #   FAKE_MATERIALIZE=fail      platform_materialize fails
 #   FAKE_MATERIALIZE_LOG=FILE  append the WORK/BASE/PARAMS it was handed
 #   FAKE_MEASURE=fail          platform_measure returns 1
-#   FAKE_MEASURE_BODY=JSON     body written to OUT (default: one eligible row)
+#   FAKE_MEASURE_BODY=JSON     body written to OUT (default: one eligible row
+#                              per joint path, old-only paths scored lower)
 #   FAKE_MEASURE_LOG=FILE      append the WORK/OUT it was handed
 JQ_FAKE=${JQ_BIN:-jq}
 
@@ -29,10 +29,33 @@ platform_measure() { # WORK OUT
         return 1
     fi
     if [ -n "${FAKE_MEASURE_LOG:-}" ]; then
-        printf 'work=%s\nout=%s\n' "$_fms_work" "$_fms_out" >> "$FAKE_MEASURE_LOG" 2>/dev/null || :
+        _fms_pub=no
+        [ -f "$_fms_work/published.json" ] && [ ! -L "$_fms_work/published.json" ] && _fms_pub=yes
+        printf 'work=%s\nout=%s\npublished=%s\n' "$_fms_work" "$_fms_out" "$_fms_pub" >> "$FAKE_MEASURE_LOG" 2>/dev/null || :
     fi
     _fms_body=${FAKE_MEASURE_BODY:-}
-    [ -n "$_fms_body" ] || _fms_body='[{"tag":"fake","eligible":true,"score":1}]'
+    if [ -z "$_fms_body" ]; then
+        # A deterministic joint sample: every path gets one eligible row;
+        # paths that exist only in the running generation score lower, so a
+        # genuinely new candidate wins while an identical path ties and keeps.
+        _fms_body=$("$JQ_FAKE" -c \
+            --slurpfile plan "$_fms_work/plan.json" \
+            --slurpfile rules "$_fms_work/rules.json" '
+            ($plan[0].snapshot.nodes | map(.tag)) as $tags
+            | ([$plan[0].pools[].old[]] | unique) as $old
+            | ([$plan[0].pools[].new[].path] | unique) as $new
+            | [$tags[] as $t
+               | (if (($old | index($t)) != null and ($new | index($t)) == null)
+                  then "old-only" else "candidate" end) as $kind
+               | {tag:$t, measured:true, eligible:true,
+                  reliability:(if $kind=="old-only" then 0.4 else 1 end),
+                  rtt:(if $kind=="old-only" then 3 else 0.1 end),
+                  speed:(if $kind=="old-only" then 131072 else 1048576 end),
+                  country:"US",
+                  sites:([$rules[0].pools[]? | select(.enabled != false) | .name]
+                         | map({key:.,value:true}) | from_entries)}]
+        ' "$_fms_work/snapshot.json") || return 1
+    fi
     printf '%s\n' "$_fms_body" > "$_fms_out" 2>/dev/null || return 1
     [ -s "$_fms_out" ]
 }
@@ -63,10 +86,21 @@ platform_materialize() { # WORK BASE PARAMS OUT
     [ -f "$_fm_base" ] || return 1
     [ -f "$_fm_params" ] || return 1
     "$JQ_FAKE" -c -n --slurpfile base "$_fm_base" --rawfile params "$_fm_params" \
-        --slurpfile run "$_fm_measurements" '
-        {schema:1, base:$base[0],
-         params:($params | split("\u0000") | map(select(length>0))),
-         run:$run[0]}
+        --slurpfile run "$_fm_measurements" --slurpfile snap "$_fm_work/snapshot.json" '
+        (($snap[0].nodes // []) | map({key:.tag, value:.outbound}) | from_entries) as $by
+        | [($run[0] // [])[] | .tag as $t | $by[$t] // empty] as $objs
+        | {schema:1, base:$base[0],
+           params:($params | split("\u0000") | map(select(length>0))),
+           run:$run[0],
+           outbounds:[$objs | to_entries[] | .key as $i | .value
+                      | .tag=("pm-auto-" + ($i | tostring))],
+           routing:{rules:[],
+                    balancers:(if ($objs | length) > 0 then
+                      [{tag:"auto",
+                        selector:[range(0; ($objs|length)) as $i | "pm-auto-" + ($i|tostring)],
+                        fallbackTag:"pm-auto-0",
+                        strategy:{type:"leastPing"}}]
+                    else [] end)}}
     ' > "$_fm_out" 2>/dev/null
 }
 
@@ -107,14 +141,6 @@ platform_verify() { # GEN_DIR
         *) : ;;
     esac
     return 0
-}
-
-platform_health() { # GEN_DIR
-    case ${FAKE_HEALTH:-ok} in
-        ok) return 0 ;;
-        degraded) return 2 ;;
-        *) return 1 ;;
-    esac
 }
 
 platform_stop() { # GEN_DIR

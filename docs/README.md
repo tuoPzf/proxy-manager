@@ -4,9 +4,10 @@
 
 | 文档 | 内容 |
 |---|---|
-| [DELIVERY-v1.1.md](DELIVERY-v1.1.md) | 1.1.1 交付说明：包清单与校验、分工、安装顺序、测试数字、未验证项、卸载与回滚 |
+| [DELIVERY-v1.1.md](DELIVERY-v1.1.md) | 1.1.1 交付说明（历史）：包清单与校验、分工、安装顺序、测试数字、未验证项、卸载与回滚 |
 | [distributor-timer.md](distributor-timer.md) | **分发器必须启用 timer 才有效**：预检、启用、验收口径、失败语义、中断与回滚边界 |
-| [STATUS-SUMMARY.md](STATUS-SUMMARY.md) | 状态摘要：版本、测试、审计结论、运行态与遗留项 |
+| [STATUS-SUMMARY.md](STATUS-SUMMARY.md) | 1.2.1 状态摘要：版本、变更、验证边界、运行态与遗留项 |
+| [RELEASE-NOTES-1.2.1.md](RELEASE-NOTES-1.2.1.md) | 1.2.1 发布说明：变更、六包、验证状态 |
 | [relay-architecture.md](relay-architecture.md) | 可选中转层：链路实现、配置、探测与失败语义、`filter: none` |
 | [egress-architecture.md](egress-architecture.md) | 控制端订阅出口：拓扑、组件、验证、切换与回滚 |
 | [BUILD.md](BUILD.md) | 从源码构建与 `vendor/` 放置说明 |

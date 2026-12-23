@@ -1,5 +1,5 @@
 [Unit]
-Description=Proxy package Linux health guard
+Description=Proxy package Linux run-generation guard
 Documentation=file:@PREFIX@/docs/README.md
 After=network-online.target @XRAY_UNIT@
 ConditionFileIsExecutable=@PREFIX@/core/apply-v11.sh

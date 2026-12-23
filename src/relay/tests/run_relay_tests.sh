@@ -1341,8 +1341,8 @@ FAKE_UNINSTALL_RUNNER
         [ -f "$CASE_DIR/result/opt-version" ] &&
         cmp -s "$fixture/VERSION" "$CASE_DIR/result/opt-version" &&
         [ "$(cat "$CASE_DIR/result/status.rc")" -eq 3 ] &&
-        grep -qx 'version:  1\.1\.0' "$CASE_DIR/result/status.out"; then
-        fault_ok 'VERSION is installed 0644 root:root and status.sh reports 1.1.0'
+        grep -qx 'version:  1\.2\.1' "$CASE_DIR/result/status.out"; then
+        fault_ok 'VERSION is installed 0644 root:root and status.sh reports 1.2.1'
     else
         fault_bad "install VERSION: rc=$(case_rc) version=$(cat "$CASE_DIR/result/opt-version" 2>/dev/null | tr '\n' '|') status=$(head -n 3 "$CASE_DIR/result/status.out" 2>/dev/null | tr '\n' '|') $(head -n 3 "$CASE_DIR/result/err" | tr '\n' '|')"
     fi
@@ -1372,8 +1372,8 @@ FAKE_UNINSTALL_RUNNER
         [ -f "$CASE_DIR/result/opt-status.sh" ] &&
         cmp -s "$fixture/status.sh" "$CASE_DIR/result/opt-status.sh" &&
         [ "$(cat "$CASE_DIR/result/status.rc")" -eq 3 ] &&
-        grep -qx 'version:  1\.1\.0' "$CASE_DIR/result/status.out"; then
-        fault_ok 'status.sh is installed 0755 root:root, byte-identical, and the installed copy reports 1.1.0'
+        grep -qx 'version:  1\.2\.1' "$CASE_DIR/result/status.out"; then
+        fault_ok 'status.sh is installed 0755 root:root, byte-identical, and the installed copy reports 1.2.1'
     else
         fault_bad "install status.sh: rc=$(case_rc) mode=$(grep ' /opt/proxy-relay/status.sh$' "$CASE_DIR/result/tree" | tr '\n' '|') status=$(head -n 3 "$CASE_DIR/result/status.out" 2>/dev/null | tr '\n' '|') $(head -n 3 "$CASE_DIR/result/err" | tr '\n' '|')"
     fi
@@ -1388,7 +1388,7 @@ FAKE_UNINSTALL_RUNNER
         tree_has '755 0 0 /opt/proxy-relay/status.sh' &&
         cmp -s "$fixture/status.sh" "$CASE_DIR/result/opt-status.sh" &&
         ! grep -q 'status: stale copy' "$CASE_DIR/result/opt-status.sh" &&
-        grep -qx 'version:  1\.1\.0' "$CASE_DIR/result/status.out"; then
+        grep -qx 'version:  1\.2\.1' "$CASE_DIR/result/status.out"; then
         fault_ok 'a hand-edited status.sh is overwritten (publish mv -f semantics), 0755 and packaged bytes win'
     else
         fault_bad "status.sh overwrite: rc=$(case_rc) mode=$(grep ' /opt/proxy-relay/status.sh$' "$CASE_DIR/result/tree" | tr '\n' '|') $(head -n 3 "$CASE_DIR/result/err" | tr '\n' '|')"

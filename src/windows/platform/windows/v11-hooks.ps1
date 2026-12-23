@@ -10,19 +10,24 @@
 #   platform_materialize   WORK BASE PARAMS OUT     build + `xray run -test`
 #   platform_restart       GEN_DIR                  XML -> Restart-Service
 #   platform_verify        GEN_DIR                  run-generation proof
-#   platform_health        GEN_DIR                  0 ok / 2 degraded / other
-#   platform_healthy       GEN_DIR                  read-only 204 probe
 #   platform_stop          GEN_DIR                  stop + confirm exit
+#
+# There is no network-quality hook. Comparison happens before a switch from
+# the device's own measurements; a running generation is only ever proved by
+# process/files/listener ownership.
 #
 # Device-local measurement (Invoke-V11PlatformMeasure) is the Windows twin of
 # the POSIX platform_measure hook: the snapshot's nodes are probed on *this*
 # device, through a throw-away Xray process per node bound to 127.0.0.1 on a
 # proved-free high port, and the ranked array is written to OUT. The controller's
 # run.json is delivery metadata and is never used as a ranking. Probes use the
-# same rules document, rounds, timeouts and scoring fields as core/sample.sh, so
-# both packages produce interchangeable measurement rows. Like the POSIX hook it
-# fans out by snapshot-index residue class (V11_MEASURE_SHARDS, default 4, at
-# most 8) and merges by the snapshot's own node order before ranking once.
+# same rules document, rounds and scoring fields as core/sample.sh, plus one
+# dynamic per-path request budget <= 60 s (5 s latency, 10 s download, 5 s
+# country/site, always bounded by the remaining budget) sized from the deduped
+# plan and heaviest shard class, so both packages produce interchangeable
+# measurement rows. Like the POSIX hook it fans out by snapshot-index residue
+# class (V11_MEASURE_SHARDS, default 4, at most 8) and merges by the snapshot's
+# own node order before ranking once.
 #
 # Run-generation proof is the Windows equivalent of the POSIX /proc proof:
 #
@@ -34,16 +39,12 @@
 #     argv element, not as a substring;
 #   * config.json hashes to meta.json and carries the protected ACL (only the
 #     configured SYSTEM/Administrators identities);
-#   * Get-NetTCPConnection shows the health port LISTENed by that child, and an
-#     Established connection owned by the same child is observed while a health
-#     request runs - the request before/after must see the same service PID and
-#     the same child PID/creation time.
+#   * Get-NetTCPConnection shows the health port LISTENed by that child,
+#     and the service/child identity remains unchanged after the check.
 #
-# The HTTP 204 belongs to platform_health. Keeping it out of platform_verify is
-# what lets a provably fail-closed empty pool commit as applied-degraded
-# instead of rolling back.
+# platform_verify proves process ownership without requiring HTTP 204; network
+# quality is measured separately and does not invalidate process ownership.
 
-$script:V11HealthUrl = 'https://www.gstatic.com/generate_204'
 $script:V11ServiceStatName = 'service-stat.json'
 
 function Get-V11HookPackage {
@@ -173,75 +174,12 @@ function Test-V11OwnedListener {
     return ($connections.Count -ge 1)
 }
 
-function Test-V11OwnedEstablished {
-    param([int]$Port, [int]$ProcessId)
-    if ($Port -le 0 -or $ProcessId -le 0) { return $false }
-    try {
-        $connections = @(Get-NetTCPConnection -LocalPort $Port -State Established -OwningProcess $ProcessId -ErrorAction SilentlyContinue)
-    } catch { return $false }
-    return ($connections.Count -ge 1)
-}
-
-function Start-V11ProbeProcess {
-    param([hashtable]$Package, [int]$Port, [int]$TimeoutSeconds)
-    $url = $script:V11HealthUrl
-    $argv = @('--disable', '--globoff', '--silent', '--show-error',
-        '--noproxy', '', '--socks5-hostname', ('127.0.0.1:' + $Port),
-        '--max-time', [string]$TimeoutSeconds, '-o', 'NUL', '-w', '%{http_code}', '--', $url)
-    return (Start-ProxyCommand -Exe $Package.Curl -ArgumentList $argv)
-}
-
-# One probe with connection ownership observed while it runs.
-# Returns @{ Owned = bool; Status = "204"; Code = exit; ... } and never throws.
-function Invoke-V11OwnedProbe {
-    param([hashtable]$Package, [int]$Port, [int]$ChildPid, [int]$TimeoutSeconds)
-    $result = @{ Owned = $false; Status = ''; Code = -1 }
-    if ($Port -le 0 -or $ChildPid -le 0) { return $result }
-    $process = $null
-    try {
-        $process = Start-V11ProbeProcess -Package $Package -Port $Port -TimeoutSeconds $TimeoutSeconds
-    } catch {
-        return $result
-    }
-    try {
-        $probeClock = [Diagnostics.Stopwatch]::StartNew()
-        $limitMs = [int][Math]::Max(0, $TimeoutSeconds * 1000)
-        while ($probeClock.ElapsedMilliseconds -lt $limitMs) {
-            if (Test-V11OwnedEstablished -Port $Port -ProcessId $ChildPid) { $result.Owned = $true; break }
-            if ($process.HasExited) { break }
-            Start-Sleep -Milliseconds 20
-        }
-        # Even a fast probe can close its connection before the first poll; give
-        # the bookkeeping one last look before declaring the observation failed.
-        if (-not $result.Owned -and (Test-V11OwnedEstablished -Port $Port -ProcessId $ChildPid)) {
-            $result.Owned = $true
-        }
-        $wait = [int][Math]::Max(0, $limitMs - $probeClock.ElapsedMilliseconds)
-        if ($process.HasExited) {
-            # nothing left to wait for
-        } elseif ($wait -gt 0 -and $process.WaitForExit($wait)) {
-            # exited within the shared deadline
-        } else {
-            try { $process.Kill() } catch { }
-            try { $null = $process.WaitForExit(1000) } catch { }
-        }
-        try { $result.Status = ([string]$process.StandardOutput.ReadToEnd()).Trim() } catch { }
-        try { $null = $process.StandardError.ReadToEnd() } catch { }
-        try { if ($process.HasExited) { $result.Code = $process.ExitCode } } catch { }
-    } catch {
-        $result.Owned = $false
-    } finally {
-        try { $process.Dispose() } catch { }
-    }
-    return $result
-}
-
 function Get-V11RunProof {
     <#
       Identity of the running generation, or $null. Checks the service PID, the
       single direct xray.exe child, its creation time and its exact argv. This
-      is the cheap part shared by verify/health/stop; the caller adds the file,
-      listener and HTTP proofs it needs.
+      is the cheap part shared by verify/stop; the caller adds the file,
+      and listener proofs it needs.
     #>
     param([hashtable]$Package, [string]$Config)
     if (-not (Test-V11PlainFile $Config)) { return $null }
@@ -442,9 +380,79 @@ function Wait-V11MeasureProbe {
     return $false
 }
 
+# Per-path probe budget. Every request of one measured path (latency rounds,
+# download rounds, the country lookup and all site attempts) shares one wall
+# clock, capped at 60 s and dynamically reduced so the heaviest residue-class
+# shard fits the device's 3600 s measurement window after reserving per-node
+# process overhead and shard grace. Candidate and active-generation paths use
+# the same budget. Each request is additionally capped (latency 5 s, download
+# 10 s, country 5 s, each site attempt 5 s) and can never outlive the remaining
+# budget. A request that hits its cap is a failed attempt, not a failed run:
+# whatever succeeded is kept and a site remains unpassed unless it reached its
+# required successes. Only a lost probe listener aborts the node, and an
+# aborted probe fails the run instead of publishing an unmeasured row as zero.
+# A path set that cannot fit even the minimum budget fails before any probe.
+$script:V11MeasureMaxBudgetSeconds = 60
+$script:V11MeasureWindowSeconds = 3600
+$script:V11MeasureDeadlineCapSeconds = 4200
+$script:V11MeasureMinBudgetSeconds = 2
+$script:V11MeasureNodeOverheadSeconds = 10
+$script:V11MeasureLatencyCapSeconds = 5
+$script:V11MeasureDownloadCapSeconds = 10
+$script:V11MeasureCountryCapSeconds = 5
+$script:V11MeasureSiteCapSeconds = 5
+
+# The real load is the heaviest residue class ceil(paths/shards) of the
+# deduplicated candidate-plus-old plan. Reserve the fan-out grace and ten
+# seconds of process overhead per path, then shrink the per-path budget to fit
+# the device 3600 s window (never above 60 s). $null means even the 2 s minimum
+# cannot fit: the caller refuses the measurement before spawning or probing.
+# The 60 s cap is what the arithmetic gives for a light but not tiny plan:
+# 256 paths over four shards is 64 per shard, (3600-180-640)/64 = 43 s, while
+# 16 paths over four shards is 4 per shard and reaches the cap: 60 s, with a
+# fan-out deadline of 180 + 4*(60+10) = 460 s. Both sides of the comparison
+# always receive the same number.
+function Get-V11MeasurePathBudget {
+    param([int]$Paths, [int]$Shards)
+    if ($Paths -lt 1 -or $Shards -lt 1 -or $Shards -gt 64) { return $null }
+    $load = [int][Math]::Ceiling([double]$Paths / [double]$Shards)
+    if ($load -lt 1) { return $null }
+    $available = [double]$script:V11MeasureWindowSeconds - [double]$script:V11MeasureShardGraceSeconds - ($load * [double]$script:V11MeasureNodeOverheadSeconds)
+    if ($available -le 0) { return $null }
+    $budget = [Math]::Floor($available / [double]$load)
+    if ($budget -gt [double]$script:V11MeasureMaxBudgetSeconds) {
+        $budget = [double]$script:V11MeasureMaxBudgetSeconds
+    }
+    if ($budget -lt [double]$script:V11MeasureMinBudgetSeconds) { return $null }
+    $perNode = $budget + [double]$script:V11MeasureNodeOverheadSeconds
+    $deadline = [double]$script:V11MeasureShardGraceSeconds + ($load * $perNode)
+    if ($deadline -gt [double]$script:V11MeasureDeadlineCapSeconds) { return $null }
+    return [pscustomobject]@{
+        Paths          = $Paths
+        Shards         = $Shards
+        Load           = $load
+        BudgetSeconds  = [double]$budget
+        PerNodeSeconds = $perNode
+        DeadlineSeconds = $deadline
+    }
+}
+
+# Remaining wall clock of the current path budget, bounded by the per-request
+# cap. 0 means no request may run any more; the caller records a failure for
+# that attempt and keeps the row already collected.
+function Get-V11MeasureBudgetLimit {
+    param([double]$Cap, $Clock, [double]$BudgetSeconds)
+    if ($null -eq $Clock -or $Cap -le 0 -or $BudgetSeconds -le 0) { return 0.0 }
+    $remaining = $BudgetSeconds - $Clock.Elapsed.TotalSeconds
+    if ($remaining -le 0) { return 0.0 }
+    if ($remaining -lt $Cap) { return $remaining }
+    return $Cap
+}
+
 # One request through the probe's private SOCKS inbound. Fatal marks a lost
 # listener (ours or somebody else's): the node measurement must stop instead of
-# trusting a response that may not have come through this probe.
+# trusting a response that may not have come through this probe. A timeout or
+# a non-zero curl status is an ordinary failed request (Fatal stays false).
 function Invoke-V11MeasureRequest {
     param(
         [hashtable]$Package,
@@ -454,9 +462,10 @@ function Invoke-V11MeasureRequest {
         [string]$Url,
         [string]$Destination,
         [int]$Cap,
-        [int]$Limit
+        [double]$Limit
     )
     $result = @{ Code = -1; Status = '000'; Elapsed = '0'; Speed = '0'; Size = '0'; Fatal = $false }
+    if ($Limit -le 0) { return $result }
     if ($Port -le 0 -or $ProcessId -le 0 -or [string]::IsNullOrEmpty($CurlConfig)) {
         $result.Fatal = $true
         return $result
@@ -465,14 +474,15 @@ function Invoke-V11MeasureRequest {
         $result.Fatal = $true
         return $result
     }
+    $limitText = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.###}', $Limit)
     $argv = @('--disable', '--config', $CurlConfig, '--globoff', '--noproxy', '',
         '--proxy', ('socks5h://127.0.0.1:' + $Port), '--proto', '=https',
-        '--connect-timeout', '4', '--max-time', [string]$Limit)
+        '--connect-timeout', '4', '--max-time', $limitText)
     if ($Cap -gt 0) { $argv += @('--max-filesize', [string]$Cap) }
     $argv += @('-sS', '-o', $Destination,
         '-w', '%{http_code} %{time_total} %{speed_download} %{size_download}', '--url', $Url)
     $run = Invoke-ProxyCommand -Exe ([string]$Package.Curl) -ArgumentList $argv `
-        -TimeoutMilliseconds (($Limit + 30) * 1000)
+        -TimeoutMilliseconds ([int][Math]::Ceiling(($Limit + 5) * 1000))
     $result.Code = [int]$run.Code
     $metric = @(([string]$run.Output).Trim() -split '\s+' | Where-Object { $_ -ne '' })
     if ($metric.Count -ge 4) {
@@ -485,11 +495,14 @@ function Invoke-V11MeasureRequest {
     return $result
 }
 
-# Probe one node and return its measurement row, or $null. Same rounds, gates,
-# timeouts and accepted codes as the POSIX sampler: three latency requests
-# (200/204), the download rounds only after at least two latency successes, the
-# country lookup only after a complete download set, and one protected attempt
-# per pool site.
+# Probe one node and return its measurement row, or $null. Same rounds and
+# accepted codes as the POSIX sampler: three latency requests (200/204), every
+# download round, then the country lookup and site probes. There is no
+# "enough latency/download successes" gate: all attempts are recorded and the
+# comparison decides from reliability, latency and throughput. Every request
+# of this path draws from the same 60 s budget and is capped by the remaining
+# time; a timeout only fails that attempt, while a lost probe process still
+# aborts the run without publishing a row.
 function Measure-V11MeasureNode {
     param(
         [hashtable]$Package,
@@ -502,20 +515,24 @@ function Measure-V11MeasureNode {
         [string]$DownFile,
         [string]$TraceFile,
         [string]$SiteFile,
-        [string]$DefaultSitesFile
+        [string]$DefaultSitesFile,
+        [double]$BudgetSeconds = 60
     )
+    if ($BudgetSeconds -le 0 -or $BudgetSeconds -gt [double]$script:V11MeasureMaxBudgetSeconds) { return $null }
     $jq = Get-V11JqPath $Package
     foreach ($path in @($LatFile, $DownFile, $TraceFile, $SiteFile)) {
         try { [IO.File]::WriteAllText($path, '') } catch { return $null }
     }
-    $latencyOk = 0
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     for ($round = 0; $round -lt 3; $round++) {
+        $limit = Get-V11MeasureBudgetLimit -Cap $script:V11MeasureLatencyCapSeconds `
+            -Clock $clock -BudgetSeconds $BudgetSeconds
+        if ($limit -le 0) { break }
         $probe = Invoke-V11MeasureRequest -Package $Package -Port $Port -ProcessId $ProcessId `
-            -CurlConfig $CurlConfig -Url ([string]$Plan.latency_url) -Destination 'NUL' -Cap 65536 -Limit 8
+            -CurlConfig $CurlConfig -Url ([string]$Plan.latency_url) -Destination 'NUL' -Cap 65536 -Limit $limit
         if ($probe.Fatal) { return $null }
         if ($probe.Code -eq 0 -and ($probe.Status -eq '200' -or $probe.Status -eq '204')) {
             try { $null = [IO.File]::AppendAllText($LatFile, ([string]$probe.Elapsed + "`n")) } catch { return $null }
-            $latencyOk++
         }
     }
     $rounds = 0
@@ -525,55 +542,63 @@ function Measure-V11MeasureNode {
         $bytes = [int]$Plan.download_bytes
     } catch { return $null }
     if ($rounds -lt 1 -or $bytes -lt 1) { return $null }
-    $downloadOk = 0
-    if ($latencyOk -ge 2) {
-        for ($round = 0; $round -lt $rounds; $round++) {
-            $probe = Invoke-V11MeasureRequest -Package $Package -Port $Port -ProcessId $ProcessId `
-                -CurlConfig $CurlConfig -Url ([string]$Plan.download_url + [string]$bytes) `
-                -Destination 'NUL' -Cap $bytes -Limit 15
-            if ($probe.Fatal) { return $null }
-            if ($probe.Code -eq 0 -and $probe.Status -eq '200' -and $probe.Size -eq [string]$bytes) {
-                try { $null = [IO.File]::AppendAllText($DownFile, ([string]$probe.Speed + "`n")) } catch { return $null }
-                $downloadOk++
-            }
+    for ($round = 0; $round -lt $rounds; $round++) {
+        $limit = Get-V11MeasureBudgetLimit -Cap $script:V11MeasureDownloadCapSeconds `
+            -Clock $clock -BudgetSeconds $BudgetSeconds
+        if ($limit -le 0) { break }
+        $probe = Invoke-V11MeasureRequest -Package $Package -Port $Port -ProcessId $ProcessId `
+            -CurlConfig $CurlConfig -Url ([string]$Plan.download_url + [string]$bytes) `
+            -Destination 'NUL' -Cap $bytes -Limit $limit
+        if ($probe.Fatal) { return $null }
+        if ($probe.Code -eq 0 -and $probe.Status -eq '200' -and $probe.Size -eq [string]$bytes) {
+            try { $null = [IO.File]::AppendAllText($DownFile, ([string]$probe.Speed + "`n")) } catch { return $null }
         }
     }
-    if ($downloadOk -eq $rounds) {
+    # Same coverage as the POSIX sampler: the country lookup and the site
+    # probes run for every complete node sample, whether or not a download
+    # round happened to succeed. Network quality is comparison input only.
+    $traceLimit = Get-V11MeasureBudgetLimit -Cap $script:V11MeasureCountryCapSeconds `
+        -Clock $clock -BudgetSeconds $BudgetSeconds
+    if ($traceLimit -gt 0) {
         $trace = Invoke-V11MeasureRequest -Package $Package -Port $Port -ProcessId $ProcessId `
-            -CurlConfig $CurlConfig -Url ([string]$Plan.country_url) -Destination $TraceFile -Cap 65536 -Limit 10
+            -CurlConfig $CurlConfig -Url ([string]$Plan.country_url) -Destination $TraceFile -Cap 65536 -Limit $traceLimit
         if ($trace.Fatal) { return $null }
         if ($trace.Code -ne 0 -or $trace.Status -ne '200') {
             try { [IO.File]::WriteAllText($TraceFile, '') } catch { return $null }
         }
-        foreach ($site in @($Plan.sites)) {
-            $attempts = 0
-            $successes = 0
-            $code = '000'
-            $required = 0
-            try { $required = [int]$site.required } catch { return $null }
-            if ($required -lt 1) { return $null }
-            $codes = @($site.codes | ForEach-Object { [string]$_ })
-            while ($attempts -lt $required) {
-                $probe = Invoke-V11MeasureRequest -Package $Package -Port $Port -ProcessId $ProcessId `
-                    -CurlConfig $CurlConfig -Url ([string]$site.url) -Destination 'NUL' -Cap 0 -Limit 10
-                if ($probe.Fatal) { return $null }
-                $attempts++
-                $code = [string]$probe.Status
-                if ($probe.Code -ne 0) { break }
-                if ($codes -contains $code) { $successes++ } else { break }
+    }
+    foreach ($site in @($Plan.sites)) {
+        $attempts = 0
+        $successes = 0
+        $code = '000'
+        $required = 0
+        try { $required = [int]$site.required } catch { return $null }
+        if ($required -lt 1) { return $null }
+        $codes = @($site.codes | ForEach-Object { [string]$_ })
+        while ($attempts -lt $required) {
+            $limit = Get-V11MeasureBudgetLimit -Cap $script:V11MeasureSiteCapSeconds `
+                -Clock $clock -BudgetSeconds $BudgetSeconds
+            if ($limit -le 0) { break }
+            $probe = Invoke-V11MeasureRequest -Package $Package -Port $Port -ProcessId $ProcessId `
+                -CurlConfig $CurlConfig -Url ([string]$site.url) -Destination 'NUL' -Cap 0 -Limit $limit
+            if ($probe.Fatal) { return $null }
+            $attempts++
+            $code = [string]$probe.Status
+            if ($probe.Code -eq 0) {
+                if ($codes -contains $code) { $successes++ }
             }
-            $ok = if ($successes -eq $required) { 'true' } else { 'false' }
-            $line = Invoke-ProxyCommand -Exe $jq -ArgumentList @('-n', '-c',
-                '--arg', 'name', [string]$site.name, '--arg', 'code', $code,
-                '--argjson', 'ok', $ok, '--argjson', 'attempts', [string]$attempts,
-                '--argjson', 'successes', [string]$successes,
-                '{key: $name, value: {code: $code, ok: $ok, attempts: $attempts, successes: $successes}}') `
-                -TimeoutMilliseconds $Package.Apply.JqTimeoutMs
-            if ($line.Code -ne 0) { return $null }
-            try {
-                $null = [IO.File]::AppendAllText($SiteFile, (([string]$line.Output).Trim() + "`n"))
-            } catch { return $null }
         }
+        $ok = if ($successes -eq $required) { 'true' } else { 'false' }
+        $line = Invoke-ProxyCommand -Exe $jq -ArgumentList @('-n', '-c',
+            '--arg', 'name', [string]$site.name, '--arg', 'code', $code,
+            '--argjson', 'ok', $ok, '--argjson', 'attempts', [string]$attempts,
+            '--argjson', 'successes', [string]$successes,
+            '{key: $name, value: {code: $code, ok: $ok, attempts: $attempts, successes: $successes}}') `
+            -TimeoutMilliseconds $Package.Apply.JqTimeoutMs
+        if ($line.Code -ne 0) { return $null }
+        try {
+            $null = [IO.File]::AppendAllText($SiteFile, (([string]$line.Output).Trim() + "`n"))
+        } catch { return $null }
     }
     $row = Invoke-ProxyCommand -Exe $jq -ArgumentList @('-n', '-c', '-e',
         '--argjson', 'i', [string]$Index, '--argjson', 'rounds', [string]$rounds,
@@ -702,6 +727,21 @@ function Invoke-V11MeasureRun {
             return 1
         }
     }
+    # The budget is set from the deduplicated whole plan (candidate paths plus
+    # re-tested active-generation paths, including every relay variant) and
+    # this run's actual shard count. Both sides of the comparison therefore
+    # share one cap <= 60 s that fits the 3600 s device window; a plan that
+    # leaves less than the minimum budget refuses before any probe starts.
+    $pathsTotal = if ($ShardCount -gt 1) { $ShardNodes } else { $count }
+    if ($pathsTotal -lt $count) {
+        [Console]::Error.WriteLine('v11-measure: path-count-mismatch')
+        return 1
+    }
+    $budgetInfo = Get-V11MeasurePathBudget -Paths $pathsTotal -Shards $ShardCount
+    if ($null -eq $budgetInfo) {
+        [Console]::Error.WriteLine('v11-measure: budget-infeasible paths=' + $pathsTotal + ' shards=' + $ShardCount)
+        return 1
+    }
 
     $latFile = Join-Path $Temp 'lat'
     $downFile = Join-Path $Temp 'down'
@@ -765,7 +805,8 @@ function Invoke-V11MeasureRun {
             if ($probePid -gt 0 -and (Wait-V11MeasureProbe -Process $script:V11MeasureProbe -Port $port -TimeoutMilliseconds 5000)) {
                 $row = Measure-V11MeasureNode -Package $Package -Port $port -ProcessId $probePid `
                     -Index $index -CurlConfig $curlConfig -Plan $plan -LatFile $latFile -DownFile $downFile `
-                    -TraceFile $traceFile -SiteFile $siteFile -DefaultSitesFile $defaultSitesFile
+                    -TraceFile $traceFile -SiteFile $siteFile -DefaultSitesFile $defaultSitesFile `
+                    -BudgetSeconds ([double]$budgetInfo.BudgetSeconds)
                 if ($null -ne $row) {
                     try {
                         $null = [IO.File]::AppendAllText($rowsFile, ($row + "`n"))
@@ -936,10 +977,13 @@ function Invoke-V11PlatformMeasure {
 # measurement; no node is ever silently dropped.
 $script:V11MeasureShardDefault = 4
 $script:V11MeasureShardMax = 8
-# Worst-case wall clock allowed for one shard child before it is killed and the
-# measurement fails: the per-node timeouts plus start-up and cleanup.
-$script:V11MeasureShardSecondsPerNode = 180
-$script:V11MeasureShardGraceSeconds = 300
+# The fan-out deadline is shared by all shard children (never multiplied by
+# their count) and comes from the same deduplicated plan: grace + heaviest
+# class * (dynamic path budget + 10 s process overhead), bounded by the device
+# 3600 s window and never above the controller's 4200 s cap. Get-V11MeasurePathBudget
+# shrinks the per-path budget when relay variants and old paths raise the load;
+# if even the 2 s minimum cannot fit, the run fails before spawning anything.
+$script:V11MeasureShardGraceSeconds = 180
 
 # The child re-sources the same package the engine loaded and binds the very
 # same package table, because it is a fresh process with no inherited $script:
@@ -1080,8 +1124,16 @@ function Invoke-V11MeasureFanout {
     if (-not (Test-V11PlainFile $snapshot)) { return 1 }
     $nodes = Get-V11MeasureNodeCount -Package $Package -Work $Work
     if ($nodes -lt 1) { return 1 }
-    $perShard = [int][Math]::Ceiling($nodes / $ShardCount)
-    $waitMs = ([int]$script:V11MeasureShardGraceSeconds + ($perShard * [int]$script:V11MeasureShardSecondsPerNode)) * 1000
+    # The deduplicated union is what the device will actually probe (candidate
+    # relay variants plus old paths). Its heaviest residue class sets the
+    # dynamic per-path budget; an infeasible plan fails safely before spawn.
+    $budgetInfo = Get-V11MeasurePathBudget -Paths $nodes -Shards $ShardCount
+    if ($null -eq $budgetInfo) {
+        [Console]::Error.WriteLine('v11-measure: budget-infeasible paths=' + $nodes + ' shards=' + $ShardCount)
+        return 1
+    }
+    $deadlineSeconds = [Math]::Min([double]$script:V11MeasureDeadlineCapSeconds, [double]$budgetInfo.DeadlineSeconds)
+    $waitMs = [int][Math]::Ceiling($deadlineSeconds * 1000)
 
     $root = Join-Path $Package.State ('.measure-fan-' + [guid]::NewGuid().ToString('N'))
     $result = 1
@@ -1123,10 +1175,20 @@ function Invoke-V11MeasureFanout {
             } catch { }
         }
         $bad = $false
+        # One deadline for the whole fan-out: waiting shard by shard must not
+        # multiply the allowed wall clock by the shard count.
+        $waitClock = [Diagnostics.Stopwatch]::StartNew()
         foreach ($child in $children) {
             $process = $child.Process
             $exited = $false
-            try { $exited = $process.WaitForExit($waitMs) } catch { $exited = $false }
+            try {
+                if ($process.HasExited) {
+                    $exited = $true
+                } else {
+                    $remainingMs = [int][Math]::Max(0, [int]$waitMs - [int]$waitClock.ElapsedMilliseconds)
+                    if ($remainingMs -gt 0) { $exited = $process.WaitForExit($remainingMs) }
+                }
+            } catch { $exited = $false }
             if (-not $exited) {
                 try { $process.Kill() } catch { }
                 try { $null = $process.WaitForExit(5000) } catch { }
@@ -1408,92 +1470,8 @@ function platform_verify {
     if ($port -le 0) { return 1 }
     if (-not (Test-V11OwnedListener -Port $port -ProcessId $proof.ChildPid)) { return 1 }
 
-    # A request must be served through a connection owned by the child, and the
-    # service/child identity must be identical before and after it.
-    $probe = Invoke-V11OwnedProbe -Package $package -Port $port -ChildPid $proof.ChildPid `
-        -TimeoutSeconds ([int]$package.Apply.HealthTimeoutSeconds)
-    if (-not $probe.Owned) { return 1 }
     if (-not (Test-V11ChildUnchanged -Package $package -Config $config -Proof $proof)) { return 1 }
-    if (-not (Test-V11OwnedListener -Port $port -ProcessId $proof.ChildPid)) { return 1 }
     return 0
-}
-
-function platform_health {
-    param([string]$GenerationDirectory)
-    $healthClock = [Diagnostics.Stopwatch]::StartNew()
-    $package = Get-V11HookPackage
-    $totalMs = [int]$package.Apply.HealthTimeoutSeconds * 1000
-    $config = Join-Path $GenerationDirectory 'config.json'
-    $rules = Join-Path $GenerationDirectory 'rules.json'
-    if (-not (Test-V11PlainFile $config)) { return 1 }
-    if (-not (Test-V11PlainFile $rules)) { return 1 }
-    $proof = Get-V11RunProof -Package $package -Config $config
-    if ($null -eq $proof) { return 1 }
-    $port = Get-V11HealthPort -Package $package -Config $config
-    if ($port -le 0) { return 1 }
-    if (-not (Test-V11OwnedListener -Port $port -ProcessId $proof.ChildPid)) { return 1 }
-
-    # Own the connection observation for this health pass as well, bounded so
-    # the child pool check still has time inside the same health budget.
-    $remainingMs = [int][Math]::Max(0, $totalMs - [int]$healthClock.ElapsedMilliseconds)
-    if ($remainingMs -le 0) { return 124 }
-    $ownedTimeout = [Math]::Max(1, [Math]::Min(8, [int][Math]::Floor($remainingMs / 1000)))
-    $probe = Invoke-V11OwnedProbe -Package $package -Port $port -ChildPid $proof.ChildPid `
-        -TimeoutSeconds $ownedTimeout
-    if (-not $probe.Owned) { return 1 }
-
-    if (-not (Test-V11PlainFile $package.HealthScript)) { return 1 }
-    $remainingMs = [int][Math]::Max(0, $totalMs - [int]$healthClock.ElapsedMilliseconds)
-    if ($remainingMs -le 0) { return 124 }
-    $remaining = [int][Math]::Max(1, [Math]::Floor($remainingMs / 1000))
-    $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $package.HealthScript,
-        '-Config', $config, '-Rules', $rules, '-HealthPort', [string]$port,
-        '-TimeoutSeconds', [string]$remaining)
-    $result = Invoke-ProxyCommand -Exe $package.PowerShell -ArgumentList $arguments `
-        -TimeoutMilliseconds $remainingMs
-    if ([string]$result.Output) { [Console]::Error.WriteLine([string]$result.Output) }
-    if ($script:V11ApplyMode -ne 'guard') {
-        try {
-            $diag = Join-Path $package.State 'diagnostics'
-            $diagPath = Join-Path $diag 'health-last.log'
-            if ($result.Code -eq 0) {
-                if (Test-Path -LiteralPath $diagPath -PathType Leaf) {
-                    Remove-Item -LiteralPath $diagPath -Force -ErrorAction Stop
-                }
-            } else {
-                if (-not (Test-Path -LiteralPath $diag -PathType Container)) {
-                    if (Get-Command New-ProtectedDirectory -ErrorAction SilentlyContinue) {
-                        [void](New-ProtectedDirectory -Path $diag -Acl $package.Acl)
-                    } else {
-                        [void](New-Item -ItemType Directory -Path $diag -Force)
-                    }
-                }
-                $text = [string]$result.Output
-                if (-not $text) { $text = ('health exit ' + [string]$result.Code) }
-                if (Get-Command Write-V11TextAtomic -ErrorAction SilentlyContinue) {
-                    [void](Write-V11TextAtomic -Path $diagPath -Text $text -Acl $package.Acl)
-                } else {
-                    [IO.File]::WriteAllText($diagPath, ($text + "`n"), (New-Object Text.UTF8Encoding($false)))
-                }
-            }
-        } catch { }
-    }
-    return $result.Code
-}
-
-function platform_healthy {
-    param([string]$GenerationDirectory)
-    $package = Get-V11HookPackage
-    $config = Join-Path $GenerationDirectory 'config.json'
-    $proof = Get-V11RunProof -Package $package -Config $config
-    if ($null -eq $proof) { return 1 }
-    $port = Get-V11HealthPort -Package $package -Config $config
-    if ($port -le 0) { return 1 }
-    if (-not (Test-V11OwnedListener -Port $port -ProcessId $proof.ChildPid)) { return 1 }
-    $probe = Invoke-V11OwnedProbe -Package $package -Port $port -ChildPid $proof.ChildPid `
-        -TimeoutSeconds ([int]$package.Apply.HealthTimeoutSeconds)
-    if (-not $probe.Owned) { return 1 }
-    return $(if ($probe.Status -eq '204') { 0 } else { 1 })
 }
 
 function platform_stop {

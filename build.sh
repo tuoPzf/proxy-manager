@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build the six delivery artifacts from src/ into out/.
 #
-# One version string drives everything: VERSION below is written into each
-# package root and into the Windows MANIFEST.json. Each artifact is
+# One version string drives everything: VERSION below is checked against each
+# src/<pkg>/VERSION, written into every package root and into the Windows
+# MANIFEST.json, and verified in the unpacked archives. Each artifact is
 # self-contained: the distributor bundles the engine core it executes and the
 # Xray/jq/curl binaries it samples with; Linux/Android already ship
 # core+schema; Windows ships lib/jq.
@@ -28,8 +29,19 @@ out=$here/out
 build=$here/.build
 vendor=$here/vendor
 # Single source of truth for the package version.
-VERSION=1.1.1
+VERSION=1.2.1
 version=$VERSION
+
+# The version is single-sourced here, but each source tree also carries a
+# VERSION file for unpacked installs. A mismatch means a half-finished bump;
+# refuse to build rather than silently rewrite it into the archives.
+for pkg in distributor linux android windows relay egress; do
+    pkg_version=$(tr -d '\r\n' < "$src/$pkg/VERSION")
+    if [ "$pkg_version" != "$version" ]; then
+        echo "build: src/$pkg/VERSION is $pkg_version, expected $version" >&2
+        exit 1
+    fi
+done
 
 rm -rf "$build" "$out"
 mkdir -p "$build" "$out"
@@ -162,12 +174,12 @@ copy_tree "$src/distributor" "$d"
 mkdir -p "$d/core" "$d/schema" "$d/vendor"
 # The distributor injects only the engine files it actually executes:
 # validate.sh (+ validate-input.jq, canonical-json.jq, schema/), sample.sh,
-# score.jq and build.jq, plus the shipped-sample example. Device-side files
-# (apply.sh, check-pools.sh) are not part of this package.
+# compare.jq, score.jq and build.jq, plus the shipped-sample example. Device-side
+# files (apply.sh) are not part of this package.
 # Anything a distributor module passes to jq/sh must be listed below; grep the
 # distributor tree for "$BASE / '<file>'" before adding one.
 for engine in validate.sh validate-input.jq canonical-json.jq sample.sh \
-              score.jq build.jq sample-example.json; do
+              compare.jq score.jq build.jq sample-example.json; do
     cp -p "$src/common/core/$engine" "$d/core/$engine"
 done
 copy_tree "$src/common/schema" "$d/schema"
@@ -421,9 +433,6 @@ ALLOW = (
     ('distributor', 'lib/contract.py',
      """INBOX_ATTEMPTED = '.attempted'""",
      ('.attempted',), 'definition only: dead v1.0 constant, no runtime consumer'),
-    ('distributor', 'lib/contract.py',
-     """#: ``.attempted`` handling shared by the three publishers: claim on write,""",
-     ('.attempted',), 'comment: explains the retired vocabulary'),
 )
 
 PACKAGES = ('distributor', 'agent-linux', 'agent-android', 'agent-windows', 'relay',
@@ -705,6 +714,13 @@ for name in names:
             fail.append(f'{name}: manifest sha256 mismatch: {rel}')
         if mode is not None and stat.S_IMODE(p.stat().st_mode) != mode:
             fail.append(f'{name}: manifest mode mismatch: {rel}')
+
+    # 2b. VERSION metadata inside the archive must equal the build version.
+    version_file = archived / 'VERSION'
+    if not version_file.is_file():
+        fail.append(f'{name}: VERSION missing from archive')
+    elif version_file.read_text().strip() != version:
+        fail.append(f'{name}: VERSION is {version_file.read_text().strip()!r}, expected {version!r}')
 
     # 3. no unlisted file in the archive (nested manifests excluded)
     nested = set()

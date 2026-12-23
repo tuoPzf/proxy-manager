@@ -153,7 +153,7 @@ function Get-V11BundleRaw32Digest {
     }
     $entries = New-Object System.Collections.ArrayList
     foreach ($name in $Names) {
-        if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or $name.Contains('..')) {
+        if ($name -notmatch '^[A-Za-z0-9][\p{L}\p{N}._-]{0,127}$' -or $name.Contains('..')) {
             throw ('digest: invalid bundle member name: ' + $name)
         }
         $path = Join-Path $root.FullName $name
@@ -333,7 +333,7 @@ function Invoke-V11DigestSelfTest {
     try {
         $v1 = Join-Path $root 'v1'; $null = [IO.Directory]::CreateDirectory($v1)
         [IO.File]::WriteAllBytes((Join-Path $v1 'a.json'), ([byte[]]@()))
-        & $check 'empty-file' $script:V11Vectors.empty (Get-V11HexFromBytes (Get-V11BundleRaw32Digest -Directory $v1 -Device 'devA' -Engine 'eng1'))
+        & $check 'empty-file' $script:V11Vectors.empty (Get-V11HexFromBytes (Get-V11BundleRaw32Digest -Directory $v1 -Device 'devA' -Engine 'eng1' -Names @('a.json')))
 
         $v2 = Join-Path $root 'v2'; $null = [IO.Directory]::CreateDirectory($v2)
         [IO.File]::WriteAllBytes((Join-Path $v2 'z.json'), [byte[]](0x78))

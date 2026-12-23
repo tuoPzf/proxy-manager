@@ -232,7 +232,15 @@ function Get-Package {
             Expand-ConfigNode -Node $property.Value -Prefix $property.Name -Target $given
         }
     }
+    # Older installations may still carry these retired network-quality keys.
+    # Ignore only the exact former leaf names, never an entire section.
+    $retiredKeys = @(
+        'supervisor.health_timeout_seconds', 'apply.health_timeout_seconds',
+        'apply.health_timeout_ms', 'health.probe_timeout_seconds',
+        'health.probe_max_seconds', 'health.retry_delay_seconds', 'health.latency_codes'
+    )
     foreach ($key in $given.Keys) {
+        if ($retiredKeys -ccontains $key) { continue }
         if (-not $index.ContainsKey($key)) { throw ('package-config: unknown key ' + $key) }
     }
 
@@ -354,23 +362,13 @@ function Get-Package {
         Template          = Join-Path ([string]$values['paths.platform']) 'service.xml.tmpl'
         SupervisorScript  = Join-Path ([string]$values['paths.lib']) 'supervisor.ps1'
         ApplyScript       = Join-Path $PackageRoot 'apply.ps1'
-        HealthScript      = Join-Path ([string]$values['paths.lib']) 'health.ps1'
         Supervisor        = @{
             PollSeconds           = [int]$values['supervisor.poll_seconds']
             HealthIntervalSeconds = [int]$values['supervisor.health_interval_seconds']
-            HealthTimeoutSeconds  = [int]$values['supervisor.health_timeout_seconds']
         }
         Apply             = @{
             JqTimeoutMs          = [int]$values['apply.jq_timeout_ms']
-            HealthTimeoutSeconds = [int]$values['apply.health_timeout_seconds']
-            HealthTimeoutMs      = [int]$values['apply.health_timeout_ms']
             XrayTestTimeoutMs    = [int]$values['apply.xray_test_timeout_ms']
-        }
-        Health            = @{
-            ProbeTimeoutSeconds = [int]$values['health.probe_timeout_seconds']
-            ProbeMaxSeconds     = [int]$values['health.probe_max_seconds']
-            RetryDelaySeconds   = [int]$values['health.retry_delay_seconds']
-            LatencyCodes        = [string[]]$values['health.latency_codes']
         }
         LogLevel          = [string]$values['log.level']
         Acl               = @{

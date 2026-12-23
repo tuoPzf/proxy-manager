@@ -38,14 +38,11 @@
     "EXEMPT_UIDS",
     "EXEMPT_DESTS",
     "GUARD_TICK",
-    "HEALTH_TIMEOUT",
-    "APPLY_SETTLE_SECONDS",
     "SSHD_RETRY_SECONDS",
     "ATTEMPTED_ORPHAN_SECONDS",
     "SAMPLE_PORT_WINDOW_START",
     "SAMPLE_PORT_WINDOW_END",
-    "GUARD_MANAGED_EVERY",
-    "HEALTH_EXTERNAL_EVERY"
+    "GUARD_MANAGED_EVERY"
   ],
   "definitions": {
     "absolute_path": {
@@ -80,43 +77,149 @@
     }
   },
   "properties": {
-    "PHONE_ROOT": {"$ref": "#/definitions/absolute_path", "description": "Root of the phone service tree."},
-    "PREFIX": {"$ref": "#/definitions/absolute_path", "description": "Installed package root, below PHONE_ROOT."},
-    "STATE_DIR": {"$ref": "#/definitions/absolute_path", "description": "Private 0700 state directory below PHONE_ROOT."},
-    "INBOX_DIR": {"$ref": "#/definitions/absolute_path", "description": "Controller-published input directory."},
-    "LOG_DIR": {"$ref": "#/definitions/absolute_path", "description": "Guard/firewall log directory."},
-    "XRAY_BIN": {"$ref": "#/definitions/executable_path", "description": "Xray binary."},
-    "JQ_BIN": {"$ref": "#/definitions/executable_path", "description": "jq binary."},
-    "BUSYBOX_BIN": {"$ref": "#/definitions/executable_path", "description": "BusyBox binary used for all shell tools."},
-    "SYSTEM_BIN": {"$ref": "#/definitions/absolute_path", "description": "Android system tool directory (sh, ss, curl, iptables, ip, sysctl)."},
-    "SERVICE_D_DIR": {"$ref": "#/definitions/absolute_path", "description": "Magisk service.d hook directory."},
+    "PHONE_ROOT": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Root of the phone service tree."
+    },
+    "PREFIX": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Installed package root, below PHONE_ROOT."
+    },
+    "STATE_DIR": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Private 0700 state directory below PHONE_ROOT."
+    },
+    "INBOX_DIR": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Controller-published input directory."
+    },
+    "LOG_DIR": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Guard/firewall log directory."
+    },
+    "XRAY_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "Xray binary."
+    },
+    "JQ_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "jq binary."
+    },
+    "BUSYBOX_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "BusyBox binary used for all shell tools."
+    },
+    "SYSTEM_BIN": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Android system tool directory (sh, ss, curl, iptables, ip, sysctl)."
+    },
+    "SERVICE_D_DIR": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Magisk service.d hook directory."
+    },
     "HOOK_NAME": {
       "type": "string",
       "x-kind": "hook-name",
       "pattern": "^[a-z][a-z0-9-]{0,47}$",
       "description": "Base name of the rendered boot hook (without .sh)."
     },
-    "SSHD_BIN": {"$ref": "#/definitions/executable_path", "description": "Retained key: operator-supplied sshd binary path. The value is validated only; this version does not supervise, start or signal sshd. A nonexistent path is a normal machine."},
-    "SSHD_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Retained key: operator-supplied sshd configuration path. Validated only; this version does not read it and does not supervise sshd."},
-    "SSHD_LIB": {"$ref": "#/definitions/absolute_path", "description": "Retained key: operator-supplied library directory for the target device's sshd. Validated only; not used."},
-    "SSHD_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Retained key: optional sshd port, 1..65535; empty or absent is allowed. The value is validated only - this version neither supervises nor starts sshd, so no port is watched."},
-    "SOCKS_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback SOCKS listener."},
-    "HTTP_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback HTTP listener."},
-    "HEALTH_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Health probe listener (pm-health-socks)."},
-    "TPROXY_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Transparent proxy listener."},
-    "FW_MARK": {"$ref": "#/definitions/mark_masked", "description": "Capture fwmark and mask."},
-    "FW_TABLE": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 2147483647, "description": "Routing table used by the capture rule."},
-    "FW_PRIORITY": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 32765, "description": "ip rule priority."},
-    "FW_CLEAR_MARK": {"$ref": "#/definitions/mark_masked", "description": "Mark written for exempt traffic."},
-    "FW_SET_MARK": {"$ref": "#/definitions/mark_masked", "description": "Mark written for captured traffic."},
-    "FW_CONNMASK": {"$ref": "#/definitions/mark_plain", "description": "Connection-mark mask."},
-    "FW_ALIAS_SOCKS_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for socks."},
-    "FW_ALIAS_HTTP_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for http."},
-    "FW_ALIAS_HEALTH_PORT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 65535, "description": "Loopback alias redirect port for health."},
+    "SSHD_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "Retained key: operator-supplied sshd binary path. The value is validated only; this version does not supervise, start or signal sshd. A nonexistent path is a normal machine."
+    },
+    "SSHD_CONFIG": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Retained key: operator-supplied sshd configuration path. Validated only; this version does not read it and does not supervise sshd."
+    },
+    "SSHD_LIB": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Retained key: operator-supplied library directory for the target device's sshd. Validated only; not used."
+    },
+    "SSHD_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Retained key: optional sshd port, 1..65535; empty or absent is allowed. The value is validated only - this version neither supervises nor starts sshd, so no port is watched."
+    },
+    "SOCKS_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Loopback SOCKS listener."
+    },
+    "HTTP_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Loopback HTTP listener."
+    },
+    "HEALTH_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Reserved listener (pm-health-socks) used by the run-generation ownership proof."
+    },
+    "TPROXY_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Transparent proxy listener."
+    },
+    "FW_MARK": {
+      "$ref": "#/definitions/mark_masked",
+      "description": "Capture fwmark and mask."
+    },
+    "FW_TABLE": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Routing table used by the capture rule."
+    },
+    "FW_PRIORITY": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 1,
+      "maximum": 32765,
+      "description": "ip rule priority."
+    },
+    "FW_CLEAR_MARK": {
+      "$ref": "#/definitions/mark_masked",
+      "description": "Mark written for exempt traffic."
+    },
+    "FW_SET_MARK": {
+      "$ref": "#/definitions/mark_masked",
+      "description": "Mark written for captured traffic."
+    },
+    "FW_CONNMASK": {
+      "$ref": "#/definitions/mark_plain",
+      "description": "Connection-mark mask."
+    },
+    "FW_ALIAS_SOCKS_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Loopback alias redirect port for socks."
+    },
+    "FW_ALIAS_HTTP_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Loopback alias redirect port for http."
+    },
+    "FW_ALIAS_HEALTH_PORT": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Loopback alias redirect port for the reserved health listener."
+    },
     "FW_BASELINE_REQUIRED": {
       "type": "string",
       "x-kind": "yes-no",
-      "enum": ["yes", "no"],
+      "enum": [
+        "yes",
+        "no"
+      ],
       "description": "Kept for configuration compatibility. The takeover gate is unconditional: a missing or drifting pre-install baseline always refuses `ensure`, and this value no longer relaxes it."
     },
     "EXEMPT_UIDS": {
@@ -131,14 +234,48 @@
       "pattern": "^[0-9A-Fa-f:./ ]+$",
       "description": "Space-separated destination prefixes that bypass capture."
     },
-    "GUARD_TICK": {"type": "integer", "x-kind": "uint", "minimum": 5, "maximum": 86400, "description": "Guard loop interval in seconds."},
-    "HEALTH_TIMEOUT": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 3600, "description": "Probe timeout in seconds."},
-    "APPLY_SETTLE_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 0, "maximum": 600, "description": "Delay between config install and probe."},
-    "SSHD_RETRY_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 86400, "description": "Retained key for configuration compatibility. Validated only; this version does not supervise or start sshd, so no retry interval is used."},
-    "ATTEMPTED_ORPHAN_SECONDS": {"type": "integer", "x-kind": "uint", "minimum": 60, "maximum": 86400, "description": "Quiet window before an orphan inbox attempt is retired."},
-    "SAMPLE_PORT_WINDOW_START": {"type": "integer", "x-kind": "uint", "minimum": 1024, "maximum": 65535, "description": "First probe port (inclusive)."},
-    "SAMPLE_PORT_WINDOW_END": {"type": "integer", "x-kind": "uint", "minimum": 1025, "maximum": 65536, "description": "Probe port window end (exclusive)."},
-    "GUARD_MANAGED_EVERY": {"type": "integer", "x-kind": "uint", "minimum": 1, "maximum": 10000, "default": 10, "description": "Optional. Run the non-gating drift diagnostic (firewall-baseline.sh --check-managed, a second classification on the capture taken for --check-owned) once every N guard ticks. 1 = every tick. Absent or empty uses 10. The gating --check-owned verdict and any repair run on every tick regardless."},
-    "HEALTH_EXTERNAL_EVERY": {"type": "integer", "x-kind": "uint", "minimum": 0, "maximum": 86400, "default": 300, "description": "Optional. Seconds between external 204 health probes on the guard tick; the local proof (pid/starttime/argv/listener inode) still runs every tick. 0 = probe every tick. Absent or empty uses 300. A failed probe backs off 60, 120, then 300 s; a success, a new generation or a restart resets the schedule."}
+    "GUARD_TICK": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 5,
+      "maximum": 86400,
+      "description": "Guard loop interval in seconds."
+    },
+    "SSHD_RETRY_SECONDS": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 1,
+      "maximum": 86400,
+      "description": "Retained key for configuration compatibility. Validated only; this version does not supervise or start sshd, so no retry interval is used."
+    },
+    "ATTEMPTED_ORPHAN_SECONDS": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 60,
+      "maximum": 86400,
+      "description": "Quiet window before an orphan inbox attempt is retired."
+    },
+    "SAMPLE_PORT_WINDOW_START": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 1024,
+      "maximum": 65535,
+      "description": "First probe port (inclusive)."
+    },
+    "SAMPLE_PORT_WINDOW_END": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 1025,
+      "maximum": 65536,
+      "description": "Probe port window end (exclusive)."
+    },
+    "GUARD_MANAGED_EVERY": {
+      "type": "integer",
+      "x-kind": "uint",
+      "minimum": 1,
+      "maximum": 10000,
+      "default": 10,
+      "description": "Optional. Run the non-gating drift diagnostic (firewall-baseline.sh --check-managed, a second classification on the capture taken for --check-owned) once every N guard ticks. 1 = every tick. Absent or empty uses 10. The gating --check-owned verdict and any repair run on every tick regardless."
+    }
   }
 }

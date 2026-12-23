@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/release-1.1.1-brightgreen.svg" alt="Release">
+  <img src="https://img.shields.io/badge/release-1.2.1-brightgreen.svg" alt="Release">
   <img src="https://img.shields.io/badge/packages-6-informational.svg" alt="Packages">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Android%20%7C%20Windows-lightgrey.svg" alt="Platforms">
 </p>
@@ -21,8 +21,10 @@
 
 proxy-manager turns "subscription aggregation → latency ranking → snapshot build → multi-device publish →
 local apply" into a repeatable pipeline. The controller only fetches, measures, ranks and schedules.
-Each device re-measures on its own network, builds its configuration and atomically switches Xray.
-Devices do not share rankings and do not forward traffic for each other.
+Each device re-measures the candidate paths and its own active pool members in the same round, compares the
+scores, builds its configuration and atomically switches Xray. Devices do not share rankings and do not forward
+traffic for each other. A snapshot carries at most 256 nodes (fresh-install default and cap 256; an existing
+explicit 128 in configuration is preserved as written).
 
 The controller connects to devices with the system `ssh`/`scp`; no Ansible or other configuration
 management tool is required. Every deployment value (install prefix, ports, service names, schedule,
@@ -64,6 +66,9 @@ package at build time; it is not published on its own.
    `127.0.0.1:20808`.
 5. Run one publish round: `systemctl start proxy-distributor` (oneshot; exits when done).
 
+Upgrades follow the same order as installation: **upgrade the three device packages first, then the controller**
+(the new controller's receipt/score contract depends on upgraded agents).
+
 ## Minimal working path
 
 One controller, one device agent and one subscription URL are enough for a full round trip.
@@ -71,8 +76,8 @@ One controller, one device agent and one subscription URL are enough for a full 
 Controller:
 
 ```sh
-tar -xzf proxy-distributor-1.1.1.tar.gz
-cd proxy-distributor-1.1.1
+tar -xzf proxy-distributor-1.2.1.tar.gz
+cd proxy-distributor-1.2.1
 sha256sum -c MANIFEST.sha256
 sh install.sh --subscription-file /root/example/sub.url \
   --device 'id=web1,platform=linux,host=10.0.0.5,user=root,key=/root/example/.ssh/id_ed25519,sudo=yes'
@@ -81,8 +86,8 @@ sh install.sh --subscription-file /root/example/sub.url \
 Device (Linux example; fill in the configuration per `docs/INSTALL.md` first):
 
 ```sh
-tar -xzf proxy-agent-linux-1.1.1.tar.gz
-cd proxy-agent-linux-1.1.1
+tar -xzf proxy-agent-linux-1.2.1.tar.gz
+cd proxy-agent-linux-1.2.1
 sha256sum -c MANIFEST.sha256
 sh bin/install.sh --config config/package.conf.example --device web1 --prefix /opt/proxy-manager/agent
 ```
@@ -98,15 +103,38 @@ bin/pd-status --config /etc/proxy-manager/config.json
 credentials live only in the controller's private directory and never enter the repository or device
 packages.
 
-## Health checks
+## Measurement, scoring and switching
 
-All three device agents use the same per-member rule: each member is probed through its own loopback SOCKS inbound on one private temporary Xray instance, with relay hops included through `dialerProxy`; one member failure never fails its whole pool. Minimum available members start at `1→1, 2→1, 3→2, 4→2`: reaching the minimum passes, falling below it fails and rolls back, and a provably fail-closed empty pool reports degraded (`applied-degraded`). Concurrency is bounded by `HEALTH_PROBE_WORKERS` (default 2, 1..8), and the timeout budget covers prework, port selection, Xray start-up and probing. Output keeps `HEALTH/POOLS/PROTECTED/UNVERIFIED` and adds per-member `MEMBER` and per-pool `SITE` lines; device-side failure/degraded evidence is written to `state/diagnostics/health-last.log` (read-only guard ticks do not write it).
+- **Same-round scoring**: before switching, each device puts the new snapshot's candidate paths and the active
+  generation's actual pool members (including members already removed from subscriptions) into one plan.
+  Identical paths (including two-hop relay paths) are measured once and share the sample; candidate and current
+  sides are averaged with equal weight over the same set of pools. The score is a bounded 0–100 quality score:
+  reliability 60, latency 25, throughput 15, higher is better. Only a strictly higher candidate is applied; a tie
+  or lower keeps the active generation and writes a `skipped` receipt (`stage=score-not-higher`, `error=null`, with
+  `comparison{candidate,current,decision}`). A fresh install without an active baseline scores zero.
+- **Budget and shards**: every measured path shares one network budget capped at **60 seconds** (identical across
+  all three agents); per-request caps are 5/10/5/5 s for latency/download/country/site and never exceed the remaining
+  budget. The whole-round sampling budget defaults to 3600 s with 4 shards (cap 8, never more than the node count).
+  The per-path budget is shortened inside the round budget according to the actual path count and the heaviest
+  shard load (after reserving shard grace and per-path process overhead; on POSIX the floor is the 5 s latency cap,
+  on Windows it is 2 s, and if it cannot fit the measurement is refused before probing) and never raised above 60 s. The dynamic trim keeps the shared shard
+  deadline inside the 3600 s round budget, so the controller's `controller.wait_apply` default of 4200 s still
+  leaves 600 s for the SSH submit, the device apply and receipt polling.
+- **Missing measurements**: a path that ran out of budget, was not probed or has `measured=false` is never scored
+  as zero. The comparison requires a valid measured row for every planned path; incomplete or missing measurements
+  fail the comparison, write a `failed`/`measure-failed` receipt and barrier, and stop — no switch, active
+  generation untouched. A single request timeout fails only that attempt and keeps successful data; a measured
+  node that misses latency/download/site thresholds is a valid `measured=true`/`eligible=false` zero-score row that
+  only affects its own admission.
+- **Running generation**: after a switch only run-generation ownership is proven (pid/starttime, argv, config
+  digest, listening ownership). Network health no longer vetoes or rolls back a running generation; site
+  restrictions, `xray -test`, atomic replacement, transactional recovery and the unknown barrier remain.
 
 ## Tests and verification
 
 Each package ships its own test suite:
 
-| Suite | Result (1.1.1) |
+| Suite | Result (delivered 1.1.1 batch, historical) |
 |---|---|
 | common | 1030 PASS |
 | linux (full delivery tree with vendor) | 444/444 PASS; without vendor 435/436, sole environment item `install-replace-binaries/bin/vendor-present` |
@@ -117,8 +145,17 @@ Each package ships its own test suite:
 | egress | local fault-injection ok=120 fail=2 (host root/crontab/mount environment; source unchanged); in-package 124 checks unchanged |
 
 Built archives can be verified file by file: run `sha256sum -c SHA256SUMS` next to `SHA256SUMS`.
-**The Windows suite is a static structural test; real-machine verification is described in the
-[delivery notes](docs/DELIVERY-v1.1.md).**
+**Verification boundary**: the table above holds historical numbers from the delivered 1.1.1 batch. 1.2.1 has
+completed an isolated packaging build (six packages + `SHA256SUMS`) and offline regression (common 1078,
+compare 41, linux 515, android 1246, windows 1024, relay/egress all passing; see `docs/STATUS-SUMMARY.md`),
+and on-device deployment acceptance is complete (all six components confirmed at 1.2.1, Android applied
+successfully; the independent phone_openssh 3.1.0 module is installed and accepted, fixing Android
+publish-SSH unresponsiveness). Long-term stability and fault-injection validation were not performed.
+The Windows suite is static structural tests plus jq runtime cases
+(no PowerShell runtime);
+offline passes cannot replace real-device, whole-machine reboot, GUI or authenticated-API verification.
+Current version status is in [docs/STATUS-SUMMARY.md](docs/STATUS-SUMMARY.md); the 1.1.1 delivery record is kept in
+[docs/DELIVERY-v1.1.md](docs/DELIVERY-v1.1.md).
 
 ## Security and privacy
 
@@ -169,8 +206,8 @@ source yields different sha values, so always verify against the `SHA256SUMS` fr
 
 | Document | Contents |
 |---|---|
-| [docs/DELIVERY-v1.1.md](docs/DELIVERY-v1.1.md) | Delivery notes: artifacts and checksums, roles, install order, test numbers, unverified items, rollback |
-| [docs/STATUS-SUMMARY.md](docs/STATUS-SUMMARY.md) | Status summary: version, tests, audit results, known issues |
+| [docs/DELIVERY-v1.1.md](docs/DELIVERY-v1.1.md) | 1.1.1 delivery notes (historical): artifacts and checksums, roles, install order, test numbers, unverified items, rollback |
+| [docs/STATUS-SUMMARY.md](docs/STATUS-SUMMARY.md) | 1.2.1 status summary: version, changes, verification boundary, known issues |
 | [docs/relay-architecture.md](docs/relay-architecture.md) | Relay layer: chaining, configuration, probing and failure semantics |
 | [docs/egress-architecture.md](docs/egress-architecture.md) | Subscription egress: topology, components, verification, rollback |
 | [docs/BUILD.md](docs/BUILD.md) | Build steps and `vendor/` layout |
@@ -219,3 +256,8 @@ and preserve the scene with a dedicated exit code when the rollback boundary can
 
 **Which proxy protocols are supported?**
 Xray handles protocols and transports; this project only builds, distributes and applies configuration.
+
+**What is the snapshot cap? Will my existing 128 config be changed?**
+Fresh installs default to a cap of 256 nodes (the schema cap is 256 for all three agents). An existing explicit
+128 in configuration (or any other old value inside the schema range) is preserved as written and keeps working;
+it is never raised or rewritten automatically.

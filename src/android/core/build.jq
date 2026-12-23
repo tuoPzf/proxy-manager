@@ -9,6 +9,33 @@ def enabled: .enabled != false;
 def cap: if type == "number" and floor == . and . >= 1 and . <= 4 then . else error("invalid pool take") end;
 def named($key): .[$key] | select(type == "string" and length > 0);
 def unique_tags($xs; $key): [$xs[] | named($key)] | length == (unique|length);
+# Only real proxy outbounds may enter a pool. Empty/unknown protocol values
+# are refused as well, so a malformed descriptor cannot slip past the deny
+# list, and a tampered selected row is held to this same check.
+def proxy_protocol:
+  . as $p
+  | ($p|type)=="string" and ($p|length)>0
+    and (($p | IN("blackhole","freedom","loopback","dns")) | not);
+def proxy_outbound: (.protocol? // "") | proxy_protocol;
+# A pool's selected rows are that pool's own measurements. The same node tag
+# can be measured over two different relay legs (for example auto and a site
+# pool) with different site/country/history results, so selected rows are
+# validated on their own and never replaced by an auto row with the same tag.
+def selected_rows($sel; $sources; $pool_name):
+  if $sel == null then null
+  elif ($sel|type) != "array" then error("invalid selected pool rows for pool " + $pool_name)
+  elif any($sel[];
+      (type != "object")
+      or ((.tag|type) != "string")
+      or ($sources[.tag] == null)
+      or (($sources[.tag].outbound | proxy_outbound) | not)
+      or (.measured == false)
+      or (.eligible != true)
+      or (has("score") and ((.score|type) != "number" or (.score|isfinite|not)
+                            or .score < 0 or .score > 100))
+    ) or (($sel|map(.tag)|length) != ($sel|map(.tag)|unique|length))
+  then error("invalid selected pool rows for pool " + $pool_name)
+  else $sel end;
 # Legacy v2 wrote an untagged catch-all {type:"field",network:"tcp,udp",
 # balancerTag:"auto"} at the end of routing.rules. It carries no ruleTag, no
 # inboundTag and no domain/ip/port restriction, so it silently outranks the
@@ -125,7 +152,7 @@ def relay_params($d; $name):
     elif $entry.relay.protocol != "shadowsocks"
          or ($entry.relay.network // "tcp") != "tcp"
       then error("relay protocol invalid for pool " + $name)
-    else $entry.relay end;
+    else $entry.relay | .network = (.network // "tcp") end;
 def landing_tag($pool; $i): "pm-" + $pool + "-" + ($i|tostring);
 def hop_tag($pool; $i): "pm--hop-" + $pool + "-" + ($i|tostring);
 # The first hop is the selected node's own outbound under a reserved tag; the
@@ -137,7 +164,7 @@ def relay_landing($relay; $pool; $i):
   {tag:landing_tag($pool; $i), protocol:$relay.protocol,
    settings:{servers:[{address:$relay.host, port:$relay.port,
                        method:$relay.method, password:$relay.password}]},
-   streamSettings:{network:$relay.network, sockopt:{dialerProxy:hop_tag($pool; $i)}}};
+   streamSettings:{network:($relay.network // "tcp"), sockopt:{dialerProxy:hop_tag($pool; $i)}}};
 # QUIC/UDP is not carried by the relay leg. A pool with an explicit domain
 # list scopes the block to those domains; the auto pool has none, so its rule
 # uses network:udp alone (a domain:null rule is invalid Xray config). Owner
@@ -157,11 +184,16 @@ one($snapshot) as $s | one($measurements) as $m | one($rules) as $r | one(one($d
 | INDEX($s.nodes[]; .tag) as $sources
 | [$m[] | select(.eligible == true) ] as $eligible
 | if any($eligible[]; (.tag|type)!="string" or (.score|type)!="number" or (.score|isfinite|not)
-                     or .score < 0 or ($sources[.tag] == null)) or (unique_tags($eligible; "tag")|not)
+                     or .score < 0 or .score > 100 or ($sources[.tag] == null))
+     or (unique_tags($eligible; "tag")|not)
   then error("invalid eligible score rows") else . end
-| ($eligible | sort_by(.score,.tag)
-   | map(select(.tag as $t | $sources[$t].outbound.protocol | IN("blackhole","freedom","loopback","dns") | not))) as $rank
+| ($eligible
+   | map(select(.tag as $t | $sources[$t].outbound | proxy_outbound))
+   | sort_by([-(.score), .tag])) as $rank
 | if ($rank|length) == 0 then error("no eligible measured proxy nodes") else . end
+| (if ($m[0]|type)=="object" then $m[0].selected? else null end) as $selected_map
+| if $selected_map != null and ($selected_map|type)!="object"
+  then error("invalid selected pool map") else . end
 | ($r.default_pool.take | cap) as $auto_take
 | {name:"auto",mode:"populated",out:copies($rank[:$auto_take];$sources;"auto")} as $auto
 | [$r.pools[] | select(enabled) | . as $p
@@ -171,8 +203,11 @@ one($snapshot) as $s | one($measurements) as $m | one($rules) as $r | one(one($d
    # filter:none skips the site probe and every country/source filter: the pool
    # takes the same rows as the auto pool, so "none + relay" is exactly "auto
    # members over the relay chain".
-   | (if $filter == "none" then $rank[:$take]
-      else [$rank[] | . as $row | select(.sites[$p.name] == true)
+    | ($selected_map[$p.name] // null) as $sel
+    | (if $sel == null then $rank
+       else selected_rows($sel; $sources; $p.name) end) as $pool_rank
+    | (if $filter == "none" then $pool_rank[:$take]
+      else [$pool_rank[] | . as $row | select(.sites[$p.name] == true)
       | select($p.match.countries == null or ($p.match.countries|index($row.country)) != null)
       | select($p.match.allow_source_ids == null or ($p.match.allow_source_ids|index($sources[$row.tag].source_id)) != null)
       | select(($p.match.exclude_tags // []|index($row.tag)) == null)] [:$take] end) as $rows

@@ -9,7 +9,7 @@ BusyBox 和 `/system/bin`。核心是共享的 v1.1 事务引擎 `core/apply-v11
 ```text
 bin/                    install / apply / upgrade / uninstall / status
 contract/               v1.1 契约（与 common 逐字节一致）
-core/                   jq 校验、评分、构建、健康探测、事务引擎、base 生成（池可设 filter:none，跳过站点探测直接取 auto 排名）
+core/                   jq 校验、评分、构建、同轮比分、事务引擎、base 生成（池可设 filter:none，跳过站点探测直接取 auto 排名）
 platform/android/       v11-hooks.sh、guard.sh、firewall.sh、firewall-baseline.sh、service.d 钩子模板
 config/                 android.conf 示例与 schema
 docs/                   本目录
@@ -19,6 +19,7 @@ schema/                 输入 JSON schema
 state/                  install-id、applied、generations、receipts、锁
 inbox/                  控制端发布的 bundle-*
 logs/
+tests/                  离线回归测试驱动
 ```
 
 ## 配置
@@ -61,22 +62,20 @@ guard 每个 tick 先处理 inbox：存在已提交 bundle（`bundle-*/bundle.js
 （没有 `pending.json`、`claim.json`、`freeze`）时，先用 `bin/apply.sh --published` 跑一次
 正常事务（领取、测量、生成、切换、写回执）；锁被现有事务占用（75/76）就跳过本 tick，
 失败只在 `state/attention` 记一条 `inbox-apply-failed`，不在 tick 内重试。之后（成功或
-失败都一样）继续做只读健康观察：调用一次 `core/apply-v11.sh --guard`。这条路径只在
-事务锁可用时读取 active 代并做健康观察；锁忙、没有 active 代或健康失败都不会触发重启
-或写状态。
+失败都一样）继续做只读的运行代证明：调用一次 `core/apply-v11.sh --guard`。这条路径只在
+事务锁可用时读取 active 代并做 `platform_verify`；锁忙、没有 active 代或证明失败都不会
+触发重启或写状态。
 
-健康观察之后，同一把锁内还会调用 `platform_guard` 修复透明代理面：`firewall.sh status`
+运行代证明之后，同一把锁内还会调用 `platform_guard` 修复透明代理面：`firewall.sh status`
 不是 `FW ok` 时执行 `firewall.sh ensure`；修复失败只写 `state/attention`
-（`firewall-drift-unrepaired`），不改变本 tick 的健康结论，也不会自行重启 Xray。
-不带锁的只读观察（`status.sh`、`platform_health`/`platform_healthy`）从不执行 `ensure`。
+（`firewall-drift-unrepaired`），不改变本 tick 的证明结论，也不会自行重启 Xray。
+不带锁的只读观察（`status.sh`）从不执行 `ensure`。
 
 每个 tick 只抓一次规则面快照：门禁用的 `--check-owned` 抓取结果交给非门禁的
 `--check-managed` 复用；后者只是诊断，按 `GUARD_MANAGED_EVERY`（默认 10 个 tick）
-降频。健康探测也分频：本机存活证明每个 tick 都跑，外站探测按
-`HEALTH_EXTERNAL_EVERY`（默认 300 秒，失败退避 60/120/300 秒）执行。健康本体逐成员
-探测：每个成员经一次性隔离 Xray 的独立回环 SOCKS inbound 检查，阈值 `1→1、2→1、
-3→2、4→2`，并发 worker 默认 2（`HEALTH_PROBE_WORKERS`，1..8），事务失败/降级证据写入
-`state/diagnostics/health-last.log`。细节见 `docs/INSTALL.md` 的「每个 tick 的开销」。
+降频。运行代证明（pid、starttime、argv、配置摘要与监听归属）每个 tick 都跑，不做外站
+探测。候选与在用池成员的同轮测量只在 apply 事务内进行，结果只决定是否切换。细节见
+`docs/INSTALL.md` 的「每个 tick 的开销」。
 
 观察失败时 guard 再调 `core/apply-v11.sh --guard-repair`（同一把事务锁）：先验证 active
 代，只在验证失败时重启**同一代**；不改 `active`/`applied`、不写回执，没有 active 代、
@@ -118,7 +117,7 @@ sh PREFIX/bin/apply.sh --dry-run --out candidate.json
 ```
 
 `--published` 由控制端发布后的调用方执行；引擎在 `state/apply.lock`（kernel flock）
-下完成领取、校验、生成、切换、重启、运行代验证、健康和提交。失败回执、回滚和
+下完成领取、校验、生成、切换、重启、运行代证明和提交。失败回执、回滚和
 freeze 由引擎负责，包内没有第二套事务或锁。
 
 ## 状态

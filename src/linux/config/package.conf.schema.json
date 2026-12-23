@@ -27,8 +27,6 @@
     "UNIT_PREFIX",
     "PLATFORM",
     "GUARD_TICK",
-    "HEALTH_TIMEOUT",
-    "APPLY_SETTLE_SECONDS",
     "SAMPLE_PORT_WINDOW_START",
     "SAMPLE_PORT_WINDOW_END"
   ],
@@ -59,23 +57,74 @@
     }
   },
   "properties": {
-    "PREFIX": {"$ref": "#/definitions/directory_path", "description": "Installed package root."},
-    "STATE_DIR": {"$ref": "#/definitions/directory_path", "description": "Private 0700 state directory below PREFIX."},
-    "INBOX_DIR": {"$ref": "#/definitions/directory_path", "description": "Controller-published input directory."},
-    "LOG_DIR": {"$ref": "#/definitions/directory_path", "description": "Guard log directory."},
-    "XRAY_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Live Xray configuration owned by this package."},
-    "BASE_CONFIG": {"$ref": "#/definitions/absolute_path", "description": "Immutable base Xray config the v1.1 engine builds each generation from (generated from core/base-config.jq when missing)."},
-    "XRAY_ASSET_DIR": {"$ref": "#/definitions/directory_path", "description": "Directory holding geoip.dat/geosite.dat; install publishes them here and renders XRAY_ASSET_DROPIN with XRAY_LOCATION_ASSET pointing at it."},
-    "XRAY_ASSET_DROPIN": {"$ref": "#/definitions/absolute_path", "description": "systemd drop-in for XRAY_UNIT exporting XRAY_LOCATION_ASSET=XRAY_ASSET_DIR; rendered on install, refused when it differs unless --update-units, removed by uninstall when unmodified."},
-    "XRAY_BIN": {"$ref": "#/definitions/executable_path", "description": "Xray binary."},
-    "JQ_BIN": {"$ref": "#/definitions/executable_path", "description": "jq binary."},
-    "CURL_BIN": {"$ref": "#/definitions/executable_path", "description": "curl binary used by probes."},
-    "SS_BIN": {"$ref": "#/definitions/executable_path", "description": "ss binary used by the sampler."},
-    "TIMEOUT_BIN": {"$ref": "#/definitions/executable_path", "description": "timeout binary used to bound systemctl and probes."},
-    "FLOCK_BIN": {"$ref": "#/definitions/executable_path", "description": "flock binary; presence is probed at install time."},
-    "SYSTEMCTL_BIN": {"$ref": "#/definitions/executable_path", "description": "systemctl binary."},
-    "SYSTEMD_UNIT_DIR": {"$ref": "#/definitions/directory_path", "description": "Where rendered units are published."},
-    "LOGROTATE_DIR": {"$ref": "#/definitions/directory_path", "description": "Where the rendered logrotate fragment is published."},
+    "PREFIX": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Installed package root."
+    },
+    "STATE_DIR": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Private 0700 state directory below PREFIX."
+    },
+    "INBOX_DIR": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Controller-published input directory."
+    },
+    "LOG_DIR": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Guard log directory."
+    },
+    "XRAY_CONFIG": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Live Xray configuration owned by this package."
+    },
+    "BASE_CONFIG": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "Immutable base Xray config the v1.1 engine builds each generation from (generated from core/base-config.jq when missing)."
+    },
+    "XRAY_ASSET_DIR": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Directory holding geoip.dat/geosite.dat; install publishes them here and renders XRAY_ASSET_DROPIN with XRAY_LOCATION_ASSET pointing at it."
+    },
+    "XRAY_ASSET_DROPIN": {
+      "$ref": "#/definitions/absolute_path",
+      "description": "systemd drop-in for XRAY_UNIT exporting XRAY_LOCATION_ASSET=XRAY_ASSET_DIR; rendered on install, refused when it differs unless --update-units, removed by uninstall when unmodified."
+    },
+    "XRAY_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "Xray binary."
+    },
+    "JQ_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "jq binary."
+    },
+    "CURL_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "curl binary used by probes."
+    },
+    "SS_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "ss binary used by the sampler."
+    },
+    "TIMEOUT_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "timeout binary used to bound systemctl and probes."
+    },
+    "FLOCK_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "flock binary; presence is probed at install time."
+    },
+    "SYSTEMCTL_BIN": {
+      "$ref": "#/definitions/executable_path",
+      "description": "systemctl binary."
+    },
+    "SYSTEMD_UNIT_DIR": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Where rendered units are published."
+    },
+    "LOGROTATE_DIR": {
+      "$ref": "#/definitions/directory_path",
+      "description": "Where the rendered logrotate fragment is published."
+    },
     "XRAY_UNIT": {
       "type": "string",
       "x-kind": "unit-name",
@@ -94,10 +143,23 @@
       "pattern": "^[a-z][a-z0-9-]*$",
       "description": "Adapter directory name below PREFIX/platform/."
     },
-    "GUARD_TICK": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 86400, "description": "Guard loop interval in seconds."},
-    "HEALTH_TIMEOUT": {"$ref": "#/definitions/uint", "minimum": 1, "maximum": 3600, "description": "Probe timeout in seconds."},
-    "APPLY_SETTLE_SECONDS": {"$ref": "#/definitions/uint", "minimum": 0, "maximum": 600, "description": "Delay between config install and health probe."},
-    "SAMPLE_PORT_WINDOW_START": {"$ref": "#/definitions/uint", "minimum": 1024, "maximum": 65535, "description": "First probe port (inclusive)."},
-    "SAMPLE_PORT_WINDOW_END": {"$ref": "#/definitions/uint", "minimum": 1025, "maximum": 65536, "description": "Probe port window end (exclusive)."}
+    "GUARD_TICK": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1,
+      "maximum": 86400,
+      "description": "Guard loop interval in seconds."
+    },
+    "SAMPLE_PORT_WINDOW_START": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1024,
+      "maximum": 65535,
+      "description": "First probe port (inclusive)."
+    },
+    "SAMPLE_PORT_WINDOW_END": {
+      "$ref": "#/definitions/uint",
+      "minimum": 1025,
+      "maximum": 65536,
+      "description": "Probe port window end (exclusive)."
+    }
   }
 }

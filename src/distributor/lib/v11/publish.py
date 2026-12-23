@@ -44,6 +44,7 @@ SNAPSHOT_ID_RE = re.compile(r'v[0-9]+-[0-9a-f]{12}\Z')
 SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
 BUNDLE_DIGEST_RE = re.compile(r'sha256:[0-9a-f]{64}\Z')
 GEN_RE = re.compile(r'[0-9a-f]{16}\Z')
+STAGE_RE = re.compile(r'[a-z-]{1,32}\Z')
 AT_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z')
 ERROR_RE = re.compile(r'[a-z][a-z0-9-]{0,63}\Z')
 # Relay (second hop) vocabulary. The device entry only ever names a profile in
@@ -60,7 +61,6 @@ RELAY_NETWORKS = ('tcp',)
 # server cannot decode would publish a chain that never connects.
 RELAY_METHODS = ('2022-blake3-aes-256-gcm',)
 RELAY_PASSWORD_RE = re.compile(r'[A-Za-z0-9+/]{43}=\Z')
-RELAY_FIELDS = ('host', 'port', 'protocol', 'method', 'password', 'network')
 RELAY_ENTRY_KEYS = frozenset(('enabled', 'profile'))
 # Terminal results a receipt may carry (contract/receipt.sh vocabulary).
 TERMINAL_RESULTS = frozenset(('applied', 'applied-degraded', 'skipped', 'failed',
@@ -414,11 +414,6 @@ def find_publish_error(text):
     return None
 
 
-def parse_publish_error(text):
-    token = find_publish_error(text)
-    return token if token is not None else 'publish-failed'
-
-
 # ------------------------------------------------------------------ inflight
 # The flush mode belongs to the *device*. The controller never
 # reads ``<state>/sync-mode`` (that path only exists on the device), never
@@ -628,6 +623,13 @@ def receipt_settles(pending, receipt):
     bundle_digest agree with the inflight record that is being cleared. A
     missing field, a free-form result, a digest mismatch or a receipt for a
     different bundle never settles anything: the barrier stays.
+
+    One precise exception is a terminal ``failed``/``invalid-bundle`` receipt
+    from a device that could not recompute the published digest: the device
+    binds the attempt to the manifest's ``declared_bundle_digest`` (matched
+    against PENDING) and records no generation, inputs digest or comparison.
+    Legacy receipts that carry only a null or a different ``bundle_digest``
+    without that declared evidence still never settle.
     """
     if not isinstance(receipt, dict) or not isinstance(pending, dict):
         return False
@@ -651,10 +653,11 @@ def receipt_settles(pending, receipt):
         return False
     if receipt.get('snapshot_id') != snapshot:
         return False
-    if receipt.get('bundle_digest') != digest:
-        return False
     result = receipt.get('result')
     if result not in TERMINAL_RESULTS:
+        return False
+    comparison = receipt.get('comparison')
+    if 'comparison' in receipt and not valid_comparison(comparison, result):
         return False
     error = receipt.get('error')
     if result == 'failed':
@@ -669,9 +672,25 @@ def receipt_settles(pending, receipt):
             return False
     elif error is not None:
         return False
+    stage = receipt.get('stage')
+    if stage is not None and not (isinstance(stage, str) and STAGE_RE.match(stage)):
+        return False
     gen = receipt.get('gen')
     if gen is not None and not (isinstance(gen, str) and GEN_RE.match(gen)):
         return False
+    if result == 'skipped':
+        if comparison is not None:
+            # A keep verdict is a settled outcome only when the device kept a
+            # real active generation and recorded the comparison stage. The
+            # candidate was never applied, so a missing gen or another stage
+            # is not a finished keep (a first install has no current gen).
+            if not gen or stage != 'score-not-higher':
+                return False
+        elif stage == 'score-not-higher':
+            # A new-style score-not-higher skip without the bounded scores is
+            # a scoreless pseudo-success; only the historic dedupe skip (no
+            # comparison, any other/absent stage) stays acceptable.
+            return False
     local = receipt.get('local_inputs_digest')
     if local is not None and not (isinstance(local, str) and
                                   BUNDLE_DIGEST_RE.match(local)):
@@ -679,7 +698,57 @@ def receipt_settles(pending, receipt):
     at = receipt.get('at')
     if not (isinstance(at, str) and AT_RE.match(at)):
         return False
+    raw_digest = receipt.get('bundle_digest')
+    if raw_digest is not None and not (isinstance(raw_digest, str) and
+                                       BUNDLE_DIGEST_RE.match(raw_digest)):
+        return False
+    declared = receipt.get('declared_bundle_digest')
+    if declared is not None:
+        if not (isinstance(declared, str) and BUNDLE_DIGEST_RE.match(declared)):
+            return False
+        if not (result == 'failed' and error == 'invalid-bundle'):
+            return False
+        # A declared manifest digest is identity evidence only when it is
+        # exactly the digest this attempt was published with; a different
+        # declared value never settles, even if a recomputed digest matches.
+        if declared != digest:
+            return False
+    if raw_digest != digest:
+        # A device that rejects a bundle on verification can never expose a
+        # recomputed digest equal to the published one. Settle that failure
+        # only when the device also returned the manifest's declared digest,
+        # it matches PENDING exactly, and the receipt is a bare pre-generation
+        # failure: no generation, inputs digest, comparison or later stage.
+        if not (result == 'failed' and error == 'invalid-bundle' and
+                declared == digest and gen is None and local is None and
+                'comparison' not in receipt and
+                stage in ('work', 'verify')):
+            return False
     return True
+
+
+def valid_comparison(value, result):
+    """Only bounded scores and a closed decision vocabulary may enter the journal.
+
+    The shape mirrors the device contract exactly: three keys, finite scores in
+    [0, 100], and a decision that is ``apply`` only when the candidate is
+    strictly higher. A result is consistent when a win was applied, a keep was
+    skipped, or the attempt failed (before or after the comparison).
+    """
+    if not isinstance(value, dict) or set(value) != {'candidate', 'current', 'decision'}:
+        return False
+    for key in ('candidate', 'current'):
+        number = value[key]
+        if type(number) not in (int, float) or not 0 <= number <= 100:
+            return False
+    wins = value['candidate'] > value['current']
+    if value['decision'] != ('apply' if wins else 'keep'):
+        return False
+    if result == 'failed':
+        return True
+    if wins:
+        return result in ('applied', 'applied-degraded')
+    return result == 'skipped'
 
 
 def poll_settings(poll_min=None, poll_max=None, poll_jitter=None):
@@ -803,7 +872,8 @@ def settle_with_receipt(out_dir, device_id, pending, receipt):
                              receipt.get('result') or 'unknown',
                              result=receipt.get('result'),
                              error=receipt.get('error') or None,
-                             bundle_digest=pending.get('bundle_digest'))
+                             bundle_digest=pending.get('bundle_digest'),
+                             comparison=receipt.get('comparison'))
     save_record(out_dir, record)
     clear_inflight(out_dir, device_id)
     return record
@@ -1089,7 +1159,7 @@ def adapter_for(root, platform, publisher_script=None, package_root=None,
 
 
 def publish_bundle(transport, build_dir, inbox, state_dir, publisher_script,
-                   manifest, files=BUNDLE_FILES, remote_inbox_owner=None,
+                   manifest, files=BUNDLE_FILES,
                    out_dir=None, engine_version=None, adapter=None):
     """Upload and commit one already-built bundle. Returns the attempt id.
 
@@ -1290,8 +1360,8 @@ def observe_receipt(transport, state_dir, pending, deadline, adapter=None,
 
 def delivery_record(device_id, snapshot_id, attempt, publish_status,
                     apply_status='unknown', result=None, error=None,
-                    bundle_digest=None):
-    return {
+                    bundle_digest=None, comparison=None):
+    record = {
         'schema': 1,
         'device_id': device_id,
         'snapshot_id': snapshot_id,
@@ -1303,6 +1373,9 @@ def delivery_record(device_id, snapshot_id, attempt, publish_status,
         'error': error,
         'recorded_at': _now(),
     }
+    if comparison is not None:
+        record['comparison'] = comparison
+    return record
 
 
 def save_record(out_dir, record):
@@ -1426,6 +1499,7 @@ def publish_one(source, devices_path, device_id, inbox, state_dir, out_dir,
                 record = delivery_record(device_id, manifest['snapshot_id'], attempt,
                                          publish_status, receipt.get('result') or 'unknown',
                                          result=receipt.get('result'),
+                                         comparison=receipt.get('comparison'),
                                          error=receipt.get('error') or publish_error,
                                          bundle_digest=manifest['bundle_digest'])
             save_record(out_dir, record)

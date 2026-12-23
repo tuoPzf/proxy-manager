@@ -101,8 +101,8 @@ jq '.sources.egress = {mode:"socks5", host:"127.0.0.1", port:20808}' \
 chmod 600 /tmp/cfg.new && mv /tmp/cfg.new /etc/proxy-manager/config.json
 ```
 
-`doctor --skip-remote` 会报一条 `sources-file-permissions`（指向不存在的 `default.url`），
-属历史遗留告警，与拉取无关。
+`doctor --skip-remote` 按 `sources.json` 中每个已启用 source 的 `url_file` 检查路径、存在与权限，
+不再固定要求 `default.url`；只有某个已启用 source 指向的文件缺失或权限不符时才会报告该源的问题。
 
 ## 7. 回滚
 

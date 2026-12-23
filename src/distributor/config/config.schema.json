@@ -178,7 +178,7 @@
       "properties": {
         "batch_size": {"type": "integer", "minimum": 1, "maximum": 128},
         "parallel": {"type": "integer", "minimum": 1, "maximum": 128},
-        "max_selected": {"type": "integer", "minimum": 1, "maximum": 4096}
+        "max_selected": {"type": "integer", "minimum": 1, "maximum": 256}
       }
     }
   },

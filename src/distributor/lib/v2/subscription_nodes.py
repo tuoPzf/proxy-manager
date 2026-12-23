@@ -13,12 +13,14 @@ import re
 
 from import_nodes import FINGERPRINTS
 
-# Full subscription admission (no truncation). Keep the source limit aligned
-# with the strict subscription parser; the total includes retained/owner nodes.
-MAX_SOURCE_NODES = 128
-MAX_TOTAL_NODES = 192
+# Full subscription admission (no truncation). The snapshot selects at most 256
+# nodes; the total (which includes retained/owner nodes) leaves 50% filtering
+# margin above that, and DNS keeps room for the hostnames those nodes need.
+# Keep the source/entry limits aligned with the strict subscription parser.
+MAX_SOURCE_NODES = 256
+MAX_TOTAL_NODES = 384
 MAX_RETAINED_NODES = 16
-MAX_DNS_HOSTS = 64
+MAX_DNS_HOSTS = 128
 SAFE_SKIPS = {'metadata-node', 'duplicate-node', 'unsupported-protocol', 'owner-quarantined-node'}
 SOURCE_ID = re.compile(r'[a-z][a-z0-9_]{0,30}\Z')
 HASH = re.compile(r'[0-9a-f]{64}\Z')
@@ -106,7 +108,8 @@ def _report(report):
     hashes = {}
     try:
         for node in nodes:
-            if not isinstance(node, dict) or not isinstance(node.get('tag'), str):
+            if (not isinstance(node, dict) or
+                    not isinstance(node.get('tag'), str) or not node['tag']):
                 return None, 'invalid-report'
             if node.get('protocol') not in ('shadowsocks','trojan','vless','vmess'):
                 return None,'unsupported-node-protocol'

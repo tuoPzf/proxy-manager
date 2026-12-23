@@ -62,10 +62,6 @@
 # only a freshly created Xray unit is started, because a base config exists and
 # the service would otherwise come up pointing nowhere.
 #
-# Test hooks (same convention as apply-v11's PM_FAIL_AT; convenience only):
-#   PM_INSTALL_FAIL_AT=after-payload|before-manifest|after-start|before-replace|
-#                     before-publish|adopt-capture-change
-#
 # Exit codes: 0 installed (or already identical), 1 refused, nothing changed.
 set -eu
 umask 077
@@ -571,15 +567,6 @@ txn_backup() { # PATH -> sets TXN_BK_ID
 # adoption). Never replaces different content.
 txn_publish_file() { # SRC DST MODE
     _tpf_src=$1 _tpf_dst=$2 _tpf_mode=$3
-    # Fault injection: create the destination with the bundle bytes right
-    # before publish, so the re-check sees an identical but unrecorded object.
-    if [ "${PM_INSTALL_FAIL_AT:-}" = before-publish ] && absent "$_tpf_dst"; then
-        # Whatever this hook creates is still ours to undo: journal it exactly
-        # like a normal create before the re-check below refuses it.
-        if cp -- "$_tpf_src" "$_tpf_dst" 2>/dev/null; then
-            txn_log "F $_tpf_dst"
-        fi
-    fi
     if [ -e "$_tpf_dst" ] || [ -L "$_tpf_dst" ]; then
         regular "$_tpf_dst" || die "refusing to replace non-regular path: $_tpf_dst"
         cmp -s -- "$_tpf_src" "$_tpf_dst" ||
@@ -598,9 +585,6 @@ txn_publish_file() { # SRC DST MODE
 txn_replace_file() { # SRC DST MODE
     _trf_src=$1 _trf_dst=$2 _trf_mode=$3
     regular "$_trf_dst" || die "refusing to replace non-regular path: $_trf_dst"
-    if [ "${PM_INSTALL_FAIL_AT:-}" = before-replace ]; then
-        printf '\n# injected edit\n' >> "$_trf_dst" 2>/dev/null || :
-    fi
     manifest_is_ours "$INSTALLED_MANIFEST" "$_trf_dst" "$install_id" ||
         die "identity changed since preflight: $_trf_dst (refusing to overwrite)"
     _trf_oldmode=$(file_mode "$_trf_dst") || die "cannot stat $_trf_dst"
@@ -1054,9 +1038,6 @@ install_body() {
         txn_install_binary "$vendor_dir/geosite.dat" "$XRAY_ASSET_DIR/geosite.dat" 644
         install_vendor_selfcheck
     fi
-    [ "${PM_INSTALL_FAIL_AT:-}" = after-payload ] &&
-        die 'injected failure after payload (test hook)'
-
     # --- device id ----------------------------------------------------------
     if regular "$DEVICE_FILE"; then
         installed_device=$(sed -n '1p' "$DEVICE_FILE" | tr -d '\r') || die 'cannot read device id'
@@ -1155,10 +1136,6 @@ install_body() {
             # nothing changed, then override it with our drop-in - the operator's
             # unit file itself is never modified.
             adopt_rec=$(adopt_capture_unit "$unit_path") || die 'cannot record adopted Xray unit'
-            if [ "${PM_INSTALL_FAIL_AT:-}" = adopt-capture-change ]; then
-                mkdir -p -m 0755 -- "$XRAY_ADOPT_DROPIN_DIR" 2>/dev/null || :
-                : > "$XRAY_ADOPT_DROPIN_DIR/99-injected.conf" 2>/dev/null || :
-            fi
             adopt_unit_unchanged "$adopt_rec" || {
                 note "unknown: adopted unit objects changed during capture: $adopt_rec"
                 die 'adopted Xray unit changed during takeover'
@@ -1205,8 +1182,6 @@ install_body() {
     mani_write "$XRAY_ASSET_DROPIN" package
 
     # --- publish the record and reload systemd ------------------------------
-    [ "${PM_INSTALL_FAIL_AT:-}" = before-manifest ] &&
-        die 'injected failure before the installation record (test hook)'
     sort -o "$NEXT_MANIFEST" "$NEXT_MANIFEST" || die 'cannot sort installation record'
     txn_write_from_file "$NEXT_MANIFEST" "$INSTALLED_MANIFEST" 0600
     pm_run_hook "$TIMEOUT_BIN" -k 5s 60s "$SYSTEMCTL_BIN" daemon-reload || die 'systemctl daemon-reload failed'
@@ -1226,9 +1201,6 @@ install_body() {
         fi
     fi
 
-    [ "${PM_INSTALL_FAIL_AT:-}" = after-start ] &&
-        die 'injected failure after service start (test hook)'
-
     TXN_COMMITTED=yes
     printf 'proxy-package: installed %s into %s\n' \
         "$(sed -n '1p' "$PREFIX/VERSION" 2>/dev/null || printf unknown)" "$PREFIX"
@@ -1236,7 +1208,7 @@ install_body() {
     printf '%s\n' 'proxy-package: package units were not enabled; next:'
     printf '  %s enable --now %s\n' "$SYSTEMCTL_BIN" "$TIMER_UNIT"
     printf '  %s enable --now %s\n' "$SYSTEMCTL_BIN" "$GUARD_UNIT"
-    printf '%s\n' 'proxy-package: next: bin/apply.sh (apply a published bundle); bin/status.sh (health)'
+    printf '%s\n' 'proxy-package: next: bin/apply.sh (apply a published bundle); bin/status.sh (state)'
 }
 
 # ------------------------------------------------------------------ lock

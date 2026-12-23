@@ -28,15 +28,15 @@
   "files": [
     {
       "path": "VERSION",
-      "sha256": "cc52f678848b814373757b460383bf61960e4943c203735adde0a350b3e50989"
+      "sha256": "6cf4e084b47f33c9b02ef79279d157833868f8f70514169a768be353ee328fea"
     },
     {
       "path": "apply.ps1",
-      "sha256": "10e929b5bdd07136ad5cb356e28e77eb27ed1412e9fecab14f4fa88eb8c22e3b"
+      "sha256": "1fe78af21f1d2735f453c269105a62b879db66bf71739dc2392883cc87237ef0"
     },
     {
       "path": "install.ps1",
-      "sha256": "6c60358fb4bd3d152c679ca2d65615259964275178add2a8b051aa7d914b1026"
+      "sha256": "e82323fcb69e02913ea558bfb6044f5b65213f10da9b5683e3b56046296f826e"
     },
     {
       "path": "status.ps1",
@@ -48,59 +48,55 @@
     },
     {
       "path": "upgrade.ps1",
-      "sha256": "1dfe6a62f1de91bde118d3ace49d39cec411395acd8ca269d552c1e746b0436e"
+      "sha256": "59c00a754ee06d55c5c614a87c5cc345b4d4cd02b65b29a2c0d41727097bcb85"
     },
     {
       "path": "config/package.config.example.json",
-      "sha256": "5e2ca97bc741ccb5ad3d0a6f015be82e29632610cf57c40f48a5808c60912c19"
+      "sha256": "2464138261c809c3a1fea16957c9776abceb5de16e5ffff46fac96aab17d137a"
     },
     {
       "path": "config/package.config.schema.json",
-      "sha256": "4f72856087db9737c4bb44d253259dc267626c5a2ae667e0a5f9593c8084143c"
+      "sha256": "a53ebd2944bdfa6e722b8a4dde21a0ce638c8b55f043145cd81761e96d6db6f6"
     },
     {
       "path": "docs/INSTALL.md",
-      "sha256": "b4e2899084993e7c77426f6869808e2f58622967fa756799c9774f251a50f1cb"
+      "sha256": "e9fb6fb8d50e62532f9ffaafd2ed322afcd000272ed30fb68f4f318c1d4ab20e"
     },
     {
       "path": "docs/README.md",
-      "sha256": "6ad5eb95b90e3880a6030c72ba9df81f80bb5b919b48508e11c369d297fffa29"
+      "sha256": "80b4d3f3c8ba0aba7219be1e5a3eb412a970a5f76604b04dc20a8afe946b3c1c"
     },
     {
       "path": "docs/UPGRADE.md",
-      "sha256": "5fd28dc66d11f8b664c0e6ba2db479a8b787353e247a583765e7073690274eb6"
+      "sha256": "91b4362918a13b786e1c56b3c02574e3cfb12878c50ec609f3dbcc7160a19a72"
     },
     {
       "path": "lib/acl.ps1",
       "sha256": "55dc848dd0d634f2fe107cbcc69892822ba3310dc68087ff9e0aeeb7c42a6c00"
     },
     {
-      "path": "lib/health.ps1",
-      "sha256": "98888bd04914376eabbba4a45192c17ba9104edb980061ef9835509abed072e0"
-    },
-    {
       "path": "lib/paths.ps1",
-      "sha256": "337d58f827da12d962481c4958ccf2114a6614e1526e8d90ad8be6b5308fb351"
+      "sha256": "b8c7e266547f8a3da9253d7d60f0f3f6582923a129ad9201b59a7cb6fc2475ee"
     },
     {
       "path": "lib/supervisor.ps1",
-      "sha256": "8371eb49318e3a12bb187cbd1983708e3f73d909109a6ace2f5ad5f9fb7622a6"
+      "sha256": "8bcd8ff485bb29eb8817791c59ff565e1c903893f4ab1b7a5079186bfa78c57c"
     },
     {
       "path": "lib/jq/MANIFEST.sha256",
-      "sha256": "398a6e353923e6d7eff459b79acd75203e57fe37928358bffe728e7dd19c5ffd"
+      "sha256": "c607c6e36c90f102dbda4a1166e88232bdbae5b591912dbee868522e83c47321"
     },
     {
       "path": "lib/jq/build.jq",
-      "sha256": "57115f24e77021c76a1322e523dd552304e2c3125e5f5798d6fea1e40d7a340c"
+      "sha256": "eaf19025266b9a056f2141eb949e792fd3af5c4aac342bc2c15d11fd09acfb04"
     },
     {
       "path": "lib/jq/canonical-json.jq",
       "sha256": "03231805daf233d824c40f07baac07d618a8e11d0c6ad852c7f8621eaa778968"
     },
     {
-      "path": "lib/jq/health-plan.jq",
-      "sha256": "31a42c81b83c7f97db3e03e2cf97154bc3732261a1cd342925409d5a0c954c84"
+      "path": "lib/jq/compare.jq",
+      "sha256": "355e32fd3603bb0cdc2d09d9a031f90a7747c85dcb8879a0b8a8453cc2d5c34f"
     },
     {
       "path": "lib/jq/health-port.jq",
@@ -108,7 +104,7 @@
     },
     {
       "path": "lib/jq/measure-fill.jq",
-      "sha256": "2c0069d5cda8c24cd5cca5334726b3d9acfdcd8e9a8d65a10479bd2f5e462695"
+      "sha256": "3284756209342a5a19629c89555639f5188a383cede39aede9b3dca38322790d"
     },
     {
       "path": "lib/jq/measure-plan.jq",
@@ -116,15 +112,15 @@
     },
     {
       "path": "lib/jq/measure-probe.jq",
-      "sha256": "ab845f1121ecfc9ea5908dfb942f0df1b8656253f883c9158fd5c9ef3f334bcf"
+      "sha256": "2f9332085d7ada729a642574c977ecf0cd3cbf1ff4d12c226126c97dd54d51d1"
     },
     {
       "path": "lib/jq/measure-rank.jq",
-      "sha256": "dfdd7a1ffcc9a63738f02e59cf5f4256399eb362a6784d041857e7284f5e9c52"
+      "sha256": "525bf7ce2f4e53d2d26471cdcb14d52a3fb832735bf9e157e91ddfe07c0fb481"
     },
     {
       "path": "lib/jq/measure-row.jq",
-      "sha256": "046ea20252912731e200317c62cd4549fa3fcd4b0f8d48b77c8b6a9a8d50f693"
+      "sha256": "ba0b61a36b8512e37ed3342e9282d46eacd3d3024f62a16eda8ea00ac2c79ca1"
     },
     {
       "path": "lib/jq/validate-input.jq",
@@ -140,15 +136,15 @@
     },
     {
       "path": "lib/jq/schema/snapshot.schema.json",
-      "sha256": "1fca910f535fab4e57ef14dcfe9a372f8ce5a9282f649ced4279e4be4a6d2f27"
+      "sha256": "e8dbf3ff6073700f055ad5628fec451c03dc1061b89a59a83c800dffde0c7326"
     },
     {
       "path": "lib/v11/apply.ps1",
-      "sha256": "a33bcdbd10ccf0a9bcb7b2b20471990b29715ec36e834db513faf78c8055e755"
+      "sha256": "43ed1f477041f5d75c20475f66baf2dae97185bfd4d89b2e48456fe4920d4032"
     },
     {
       "path": "lib/v11/digest.ps1",
-      "sha256": "3815be3925b452790dddbc6598219ee48f1e12ba50e734152ef3a8b5d3a6eab6"
+      "sha256": "fedd58aa9f0cb01fed0596cd40201a67a2e7434b46ebb5ab525b38497ef35b4b"
     },
     {
       "path": "lib/v11/fileid.ps1",
@@ -164,11 +160,11 @@
     },
     {
       "path": "lib/v11/state.ps1",
-      "sha256": "99e39fa121e8e316a4d9a73b3981f0a947e3f380cfd24509850c2823b5218b75"
+      "sha256": "4fc256f99c787f2179822ce58619c0d879719c0250fca4b742e82b9b2244a332"
     },
     {
       "path": "licenses/BOM.md",
-      "sha256": "7f1e27c0de651f8c913999e6289ba77644e7862164e0dc572abe18c1462025b2"
+      "sha256": "ab1bdaa5d417d1f82aff1d940adaa39f038c87e238d64ea3a37ffd65f5ab3567"
     },
     {
       "path": "licenses/LICENSE-WinSW-MIT.txt",
@@ -192,12 +188,12 @@
     },
     {
       "path": "platform/windows/v11-hooks.ps1",
-      "sha256": "f6c72830d224bbd7b198ec0c87f8ec01f8010a7ef5266d62b28d74580b86fff5"
+      "sha256": "5496d823bb2020eca73619592a6ff205d04d2da5985f648944a9f0d5debfffdd"
     },
     {
       "path": "tests/run_windows_v11_tests.py",
-      "sha256": "cb9b0e8ab9e029cb6a3f2188a109eeb6a680b700ab84ea1570f639e20607cbf4"
+      "sha256": "b0bc9a7e270e70d02f284fadc2a06c5ce0ed60e61894f15ee8b98c6c65f0531f"
     }
   ],
-  "version": "1.1.1"
+  "version": "1.2.1"
 }

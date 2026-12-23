@@ -84,10 +84,8 @@ FW_BASELINE_REQUIRED=yes
 EXEMPT_UIDS=0-9999
 EXEMPT_DESTS=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 ::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8 203.0.113.10/32
 
-# Guard cadence and probe limits, in seconds.
+# Guard cadence and transaction sampling limits, in seconds.
 GUARD_TICK=30
-HEALTH_TIMEOUT=60
-APPLY_SETTLE_SECONDS=10
 
 # Retained configuration key (no sshd supervision in v1.1).
 SSHD_RETRY_SECONDS=60
@@ -100,8 +98,8 @@ ATTEMPTED_ORPHAN_SECONDS=900
 SAMPLE_PORT_WINDOW_START=18000
 SAMPLE_PORT_WINDOW_END=30000
 
-# Per-tick sampling. Both keys are optional: a configuration written before they
-# existed (or one that leaves them empty) keeps working with the defaults below.
+# Per-tick sampling. The key is optional: a configuration written before it
+# existed (or one that leaves it empty) keeps working with the default below.
 #
 # GUARD_MANAGED_EVERY - run the non-gating drift diagnostic once every N guard
 # ticks. The gating comparison (firewall-baseline.sh --check-owned) and any
@@ -112,10 +110,3 @@ SAMPLE_PORT_WINDOW_END=30000
 # 1 = every tick (the pre-sampling behaviour). Default 10 ticks (about 5 min at
 # GUARD_TICK=30).
 GUARD_MANAGED_EVERY=10
-#
-# HEALTH_EXTERNAL_EVERY - seconds between external 204 probes through the health
-# inbound. The local proof (pid, starttime, argv, listener socket inode) still
-# runs on every tick. 0 = probe every tick (the pre-sampling behaviour).
-# Default 300 s. After a failed probe the next attempt is delayed 60 s, then
-# 120 s, then 300 s (cap); a success, a new generation or a restart resets it.
-HEALTH_EXTERNAL_EVERY=300

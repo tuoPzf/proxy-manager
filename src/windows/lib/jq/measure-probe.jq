@@ -10,7 +10,7 @@
 # A device DNS override is applied only when the device entry carries one, the
 # same rule the POSIX sampler uses. Logging is off; nothing is written to the
 # device's service configuration or ports.
-.nodes[$i].outbound as $ob
+.nodes[$i] as $node
 | {log: {loglevel: "none"},
    inbounds: [{
        listen: "127.0.0.1",
@@ -23,5 +23,5 @@
            udp: false
        }
    }],
-   outbounds: [$ob]}
-+ (if $dns[0] == {} then {} else {dns: $dns[0]} end)
+   outbounds: (if $node.landing != null then [$node.landing, $node.outbound] else [$node.outbound] end)}
++ (($node.probe_dns // $dns[0]) | if . == {} then {} else {dns: .} end)

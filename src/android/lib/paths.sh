@@ -6,13 +6,14 @@
 # no value is evaluated as shell. A missing key, an unknown key, a duplicate key
 # or a value of the wrong kind stops the caller before anything is written.
 # SSHD_PORT is an optional key: it may be absent or left empty. GUARD_MANAGED_EVERY
-# and HEALTH_EXTERNAL_EVERY are optional in the same way: a configuration written
-# before they existed keeps parsing and gets their defaults (10 ticks, 300 s),
-# because a strict parser that rejected an older file would turn a package
-# upgrade into an outage. All the SSHD_* keys and SSHD_RETRY_SECONDS are retained
-# for configuration compatibility; this version does not supervise, start or
-# signal sshd, and the port value is only validated, never acted on. Every other
-# key must be present.
+# is optional in the same way: a configuration written before it existed keeps
+# parsing and gets its default (10 ticks), because a strict parser that rejected
+# an older file would turn a package upgrade into an outage. Retired keys from
+# the removed network-health gate (HEALTH_TIMEOUT, APPLY_SETTLE_SECONDS,
+# HEALTH_EXTERNAL_EVERY) are accepted and ignored. All the SSHD_* keys and
+# SSHD_RETRY_SECONDS are retained for configuration compatibility; this version
+# does not supervise, start or signal sshd, and the port value is only
+# validated, never acted on. Every other key must be present.
 #
 # Every path, port, mark, table, exemption and timing limit the package uses is
 # defined here. No platform script carries a default of its own.
@@ -26,9 +27,12 @@ FW_CLEAR_MARK FW_SET_MARK FW_CONNMASK
 FW_ALIAS_SOCKS_PORT FW_ALIAS_HTTP_PORT FW_ALIAS_HEALTH_PORT
 FW_BASELINE_REQUIRED
 EXEMPT_UIDS EXEMPT_DESTS
-GUARD_TICK HEALTH_TIMEOUT APPLY_SETTLE_SECONDS SSHD_RETRY_SECONDS
+GUARD_TICK SSHD_RETRY_SECONDS
 ATTEMPTED_ORPHAN_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
-GUARD_MANAGED_EVERY HEALTH_EXTERNAL_EVERY'
+GUARD_MANAGED_EVERY'
+# Retired keys from the removed network-health gate: still accepted (ignored)
+# so an existing configuration keeps parsing, never required or exported.
+RETIRED_CONF_KEYS='HEALTH_TIMEOUT APPLY_SETTLE_SECONDS HEALTH_EXTERNAL_EVERY'
 
 conf_keys() { printf '%s\n' $CONF_KEYS; }
 
@@ -57,6 +61,13 @@ conf_bootstrap_busybox() { # FILE
 
 conf_has_key() { # KEY
     case " $(printf '%s' "$CONF_KEYS" | bb tr '\n' ' ') " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+conf_is_retired_key() { # KEY
+    case " $(printf '%s' "$RETIRED_CONF_KEYS" | bb tr '\n' ' ') " in
         *" $1 "*) return 0 ;;
     esac
     return 1
@@ -105,16 +116,19 @@ conf_load() { # FILE
         cl_key=${cl_line%%=*}
         cl_val=${cl_line#*=}
         case $cl_key in *[!A-Z0-9_]*) die "invalid configuration key at line $cl_lineno" ;; esac
+        if conf_is_retired_key "$cl_key"; then
+            case $cl_seen in *" $cl_key "*) die "duplicate configuration key: $cl_key" ;; esac
+            cl_seen="$cl_seen$cl_key "
+            continue
+        fi
         conf_has_key "$cl_key" || die "unknown configuration key: $cl_key"
         case $cl_seen in *" $cl_key "*) die "duplicate configuration key: $cl_key" ;; esac
         cl_seen="$cl_seen$cl_key "
         # SSHD_PORT is optional: an explicitly empty value means "not set".
-        # The two sampling keys are optional too: an empty value keeps the
-        # default (see conf_defaults), so an old or hand-edited file stays valid.
+        # GUARD_MANAGED_EVERY is optional too: an empty value keeps its default.
         case $cl_key in
             SSHD_PORT) [ -n "$cl_val" ] || { SSHD_PORT=; continue; } ;;
             GUARD_MANAGED_EVERY) [ -n "$cl_val" ] || { GUARD_MANAGED_EVERY=; continue; } ;;
-            HEALTH_EXTERNAL_EVERY) [ -n "$cl_val" ] || { HEALTH_EXTERNAL_EVERY=; continue; } ;;
         esac
         conf_clean_value "$cl_val" || die "invalid value for $cl_key (line $cl_lineno)"
         eval "$cl_key=\$CCV"
@@ -135,10 +149,7 @@ conf_defaults() {
     case ${GUARD_MANAGED_EVERY:-} in
         '') GUARD_MANAGED_EVERY=10 ;;
     esac
-    case ${HEALTH_EXTERNAL_EVERY:-} in
-        '') HEALTH_EXTERNAL_EVERY=300 ;;
-    esac
-    export GUARD_MANAGED_EVERY HEALTH_EXTERNAL_EVERY
+    export GUARD_MANAGED_EVERY
 }
 
 conf_normalize() {
@@ -159,9 +170,8 @@ conf_require() {
     for cr_key in $CONF_KEYS; do
         # Optional: retained for compatibility, validated but not acted on.
         [ "$cr_key" != SSHD_PORT ] || continue
-        # Optional: defaulted by conf_defaults (old configurations lack them).
+        # Optional: defaulted by conf_defaults (old configurations lack it).
         [ "$cr_key" != GUARD_MANAGED_EVERY ] || continue
-        [ "$cr_key" != HEALTH_EXTERNAL_EVERY ] || continue
         eval "cr_val=\${$cr_key:-}"
         [ -n "$cr_val" ] || die "missing required configuration key: $cr_key"
     done
@@ -251,15 +261,9 @@ conf_validate() {
         *) die 'FW_BASELINE_REQUIRED must be yes or no' ;;
     esac
     valid_uint "$GUARD_TICK" 5 86400 || die 'GUARD_TICK must be 5..86400'
-    valid_uint "$HEALTH_TIMEOUT" 1 3600 || die 'HEALTH_TIMEOUT must be 1..3600'
-    # 1 = run the non-gating drift diagnostic on every tick (the old behaviour);
-    # 0 would mean "never", which the guard does not offer.
+    # 1 = run the non-gating drift diagnostic on every tick (the old behaviour).
     valid_uint "$GUARD_MANAGED_EVERY" 1 10000 ||
         die 'GUARD_MANAGED_EVERY must be 1..10000'
-    # 0 = probe the external 204 on every tick (the old behaviour).
-    valid_uint "$HEALTH_EXTERNAL_EVERY" 0 86400 ||
-        die 'HEALTH_EXTERNAL_EVERY must be 0..86400'
-    valid_uint "$APPLY_SETTLE_SECONDS" 0 600 || die 'APPLY_SETTLE_SECONDS must be 0..600'
     valid_uint "$SSHD_RETRY_SECONDS" 1 86400 || die 'SSHD_RETRY_SECONDS must be 1..86400'
     valid_uint "$ATTEMPTED_ORPHAN_SECONDS" 60 86400 || die 'ATTEMPTED_ORPHAN_SECONDS must be 60..86400'
     valid_uint "$SAMPLE_PORT_WINDOW_START" 1024 65535 ||
@@ -314,9 +318,9 @@ conf_export() {
     export FW_ALIAS_SOCKS_PORT FW_ALIAS_HTTP_PORT FW_ALIAS_HEALTH_PORT
     export FW_BASELINE_REQUIRED
     export EXEMPT_UIDS EXEMPT_DESTS
-    export GUARD_TICK HEALTH_TIMEOUT APPLY_SETTLE_SECONDS SSHD_RETRY_SECONDS
+    export GUARD_TICK SSHD_RETRY_SECONDS
     export ATTEMPTED_ORPHAN_SECONDS SAMPLE_PORT_WINDOW_START SAMPLE_PORT_WINDOW_END
-    export GUARD_MANAGED_EVERY HEALTH_EXTERNAL_EVERY
+    export GUARD_MANAGED_EVERY
     export PACKAGE_DIR STATE INBOX CONFIG BOOT_HOOK ANDROID_SH XRAY_ASSET_DIR XRAY_LOCATION_ASSET
     export GUARD_LOG DEVICE_FILE INSTALLED_MANIFEST APPLIED_STATE PENDING_STATE RESULT_STATE
     export PLATFORM PLATFORM_DIR PARAMS_FILE SYNC_MODE_FILE XRAY_SERVICE_STAT XRAY_HOOKS ADOPT_DIR

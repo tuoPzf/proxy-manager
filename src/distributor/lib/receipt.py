@@ -1,7 +1,7 @@
 """Per-endpoint receipts.
 
 A receipt is the only durable statement the controller makes about one device
-in one round. It carries nothing from the device except fixed tokens and a
+in one round. It carries only bounded scores, fixed tokens and a
 64-hex configuration digest, so no remote text can leak into the journal.
 """
 import json
@@ -10,6 +10,7 @@ import re
 import tempfile
 
 import contract
+from v11.publish import valid_comparison
 
 
 def build(device_id, snapshot_id, publish_status, apply_status, error=None,
@@ -58,6 +59,21 @@ def save(out_dir, device_id, receipt):
             os.unlink(tmp)
 
 
+def trusted_comparison(receipt):
+    """The bounded comparison attached to RECEIPT, or None when unusable.
+
+    Only the three-key closed vocabulary with finite scores in [0, 100] whose
+    decision and apply status agree may leave this module; journal rows and
+    receipts never carry free-form remote data.
+    """
+    if not isinstance(receipt, dict) or 'comparison' not in receipt:
+        return None
+    comparison = receipt.get('comparison')
+    if not valid_comparison(comparison, receipt.get('apply_status')):
+        return None
+    return comparison
+
+
 def is_valid(receipt, snapshot_id, device_id):
     """A receipt counts as success only when every field agrees with this round."""
     if not isinstance(receipt, dict):
@@ -68,14 +84,22 @@ def is_valid(receipt, snapshot_id, device_id):
         return False
     if receipt.get('snapshot_id') != snapshot_id:
         return False
-    if receipt.get('applied_snapshot_id') != snapshot_id:
-        return False
     if receipt.get('publish_status') != 'published':
         return False
     if receipt.get('apply_status') not in contract.ACCEPTED_APPLY:
         return False
+    if receipt.get('error') is not None:
+        return False
+    comparison = receipt.get('comparison')
+    if 'comparison' in receipt and not valid_comparison(comparison, receipt.get('apply_status')):
+        return False
+    # A verified keep settles the attempt, but the candidate never became active.
+    retained = comparison is not None and comparison.get('decision') == 'keep'
+    if receipt.get('applied_snapshot_id') != (None if retained else snapshot_id):
+        return False
     digest = receipt.get('config_sha256')
-    if digest is not None and not re.fullmatch(contract.SHA256_RE, digest):
+    if digest is not None and (not isinstance(digest, str) or
+                               not re.fullmatch(contract.SHA256_RE, digest)):
         return False
     return True
 

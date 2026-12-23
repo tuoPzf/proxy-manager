@@ -16,12 +16,12 @@
 
 | 归档名 | 解压目录 | 角色 | 安装在哪台机器 |
 | --- | --- | --- | --- |
-| `proxy-agent-linux-1.1.1.tar.gz` | `proxy-agent-linux-1.1.1/` | 设备包（agent） | Linux 设备 |
-| `proxy-agent-android-1.1.1.tar.gz` | `proxy-agent-android-1.1.1/` | 设备包（agent） | Android 设备 |
-| `proxy-agent-windows-1.1.1.zip` | `proxy-agent-windows-1.1.1/` | 设备包（agent） | Windows 设备 |
-| `proxy-distributor-1.1.1.tar.gz` | `proxy-distributor-1.1.1/` | 控制端 | 控制端主机 |
-| `proxy-relay-1.1.1.tar.gz` | `proxy-relay-1.1.1/` | 中转（relay） | 甲方自有的境外 VPS |
-| `proxy-egress-1.1.1.tar.gz` | `proxy-egress-1.1.1/` | 订阅出口（egress） | 控制端主机 |
+| `proxy-agent-linux-1.2.1.tar.gz` | `proxy-agent-linux-1.2.1/` | 设备包（agent） | Linux 设备 |
+| `proxy-agent-android-1.2.1.tar.gz` | `proxy-agent-android-1.2.1/` | 设备包（agent） | Android 设备 |
+| `proxy-agent-windows-1.2.1.zip` | `proxy-agent-windows-1.2.1/` | 设备包（agent） | Windows 设备 |
+| `proxy-distributor-1.2.1.tar.gz` | `proxy-distributor-1.2.1/` | 控制端 | 控制端主机 |
+| `proxy-relay-1.2.1.tar.gz` | `proxy-relay-1.2.1/` | 中转（relay） | 甲方自有的境外 VPS |
+| `proxy-egress-1.2.1.tar.gz` | `proxy-egress-1.2.1/` | 订阅出口（egress） | 控制端主机 |
 
 安装顺序固定：先装三个 agent 包，最后装 `proxy-distributor`。`proxy-relay` 独立安装在中转 VPS 上，不参与控制端的发布顺序；`proxy-egress` 独立安装在控制端主机上，读取控制端的 `relay.profiles` 并提供订阅出口，同样不参与设备发布顺序。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
 
@@ -31,12 +31,12 @@
 
 | 包 | 归档 | 解压后安装占用 |
 | --- | --- | --- |
-| `proxy-agent-linux-1.1.1.tar.gz` | ≈49 MB | ≈145 MB（两个架构各一份静态二进制与 geo） |
-| `proxy-agent-android-1.1.1.tar.gz` | ≈20 MB | ≈66 MB |
-| `proxy-agent-windows-1.1.1.zip` | ≈30 MB | ≈85 MB |
-| `proxy-distributor-1.1.1.tar.gz` | ≈36 MB | ≈105 MB |
-| `proxy-relay-1.1.1.tar.gz` | ≈25 MB | ≈68 MB（两个架构各一份 Xray 与 geo） |
-| `proxy-egress-1.1.1.tar.gz` | ≈25 MB | ≈68 MB（同上） |
+| `proxy-agent-linux-1.2.1.tar.gz` | ≈49 MB | ≈145 MB（两个架构各一份静态二进制与 geo） |
+| `proxy-agent-android-1.2.1.tar.gz` | ≈20 MB | ≈66 MB |
+| `proxy-agent-windows-1.2.1.zip` | ≈30 MB | ≈85 MB |
+| `proxy-distributor-1.2.1.tar.gz` | ≈36 MB | ≈105 MB |
+| `proxy-relay-1.2.1.tar.gz` | ≈25 MB | ≈68 MB（两个架构各一份 Xray 与 geo） |
+| `proxy-egress-1.2.1.tar.gz` | ≈25 MB | ≈68 MB（同上） |
 
 ## 2. 前置条件
 
@@ -47,7 +47,7 @@
   - Xray 可执行文件位于 `XRAY_BIN`：随包安装时即 `$PREFIX/bin/xray`；`--without-binaries` 时为配置里写的系统路径（默认 `/usr/local/bin/xray`），必须已存在且可执行；
   - geo 数据位于 `XRAY_ASSET_DIR`：随包安装时即 `$PREFIX/share/xray`；`--without-binaries` 时为配置值（默认 `/usr/local/share/xray`），且该目录需已有 `geoip.dat`/`geosite.dat`；
   - unit 位于 `XRAY_UNIT`（默认 `xray.service`）。缺失时安装器创建它并执行 `systemctl enable --now`；已存在时只有本安装的记录能证明其身份才升级，否则拒绝，需 `--adopt-service` 接管；接管且原 unit 正在运行时，安装结束前会重启一次以加载 drop-in（见 §5）。
-  - 配置位于 `XRAY_CONFIG`（默认 `/usr/local/etc/xray/config.json`），本包接管它；渲染出的 unit 通过 `EnvironmentFile` 读取 `PM_XRAY_CONFIG`，安装时它指向 `BASE_CONFIG`，每次 apply 由 `core/apply-v11.sh` 调用的平台钩子原子地重新指向该代的 `config.json`，随后 `platform/linux/reload.sh` 重启该 unit。
+  - 配置位于 `XRAY_CONFIG`（默认 `/usr/local/etc/xray/config.json`），本包接管它；渲染出的 unit 通过 `EnvironmentFile` 读取 `PM_XRAY_CONFIG`，安装时它指向 `BASE_CONFIG`，每次 apply 由 `core/apply-v11.sh` 调用的平台钩子原子地重新指向该代的 `config.json`，随后由 `platform_restart` 重启该 unit 并做运行代归属证明。
 - `ss`（iproute2）、`timeout`、`flock`，位于配置中给出的绝对路径。`jq`、`curl` 默认由包内二进制提供；只有在使用 `--without-binaries`（沿用系统二进制）时才必须预先存在，且 `XRAY_ASSET_DIR` 下要有自己的 `geoip.dat`/`geosite.dat`。
 - Xray 的 geo 资源通过 systemd drop-in 指向：安装器渲染 `XRAY_ASSET_DROPIN`（默认 `/etc/systemd/system/xray.service.d/10-proxy-manager-assets.conf`），内容为 `Environment="XRAY_LOCATION_ASSET=<XRAY_ASSET_DIR>"`，然后 `daemon-reload`。该文件已存在且内容不同时默认拒绝，`--update-units` 才覆盖；卸载只删本包记录、且字节未变的那一份。
 - Xray 配置必须接受构建器输出的结构：`routing.rules`、`routing.balancers`、`observatory` 以及环回入站。`core/apply-v11.sh` 在安装每个候选配置之前都用 `xray run -test` 证明它，因此不兼容的基础配置会 fail-closed，而不会被写入。
@@ -59,8 +59,8 @@
 把包解到目标 `PREFIX` 之外的任意目录，例如：
 
 ```
-tar -xzf proxy-agent-linux-1.1.1.tar.gz -C /root/example
-cd /root/example/proxy-agent-linux-1.1.1
+tar -xzf proxy-agent-linux-1.2.1.tar.gz -C /root/example
+cd /root/example/proxy-agent-linux-1.2.1
 ```
 
 bundle 自带校验：`MANIFEST.sha256` 列出每个 payload 文件的 sha256 与权限。`bin/install.sh` 校验全部条目，任何不一致都拒绝，manifest 未列出的 payload 文件同样拒绝。
@@ -124,7 +124,7 @@ systemctl enable --now UNIT_PREFIX.timer
 systemctl enable --now UNIT_PREFIX.service
 ```
 
-默认 `UNIT_PREFIX=proxy-package` 时即 `proxy-package.timer` 与 `proxy-package.service`。timer 每分钟轮询一次 `INBOX_DIR`；guard 每 `GUARD_TICK` 秒探测一次健康。
+默认 `UNIT_PREFIX=proxy-package` 时即 `proxy-package.timer` 与 `proxy-package.service`。timer 每分钟轮询一次 `INBOX_DIR`；guard 每 `GUARD_TICK` 秒做一次运行代证明（进程归属与监听归属），不做外站探测。
 
 确认两者：
 
@@ -134,9 +134,9 @@ systemctl is-active proxy-package.timer proxy-package.service
 
 ## 7. 验证
 
-控制端把 `snapshot.json`、`rules.json`、`devices.json`、`run.json` 以 `bundle-<snapshot>-<attempt>/` 提交到 `INBOX_DIR`（以 `bundle.json` 为提交标记）。timer 触发 `UNIT_PREFIX-apply.service`，它执行 `bin/apply.sh --published`；apply 每次最多领取一个已提交 bundle，校验全部输入与摘要、用 `core/build.jq` 生成候选、`xray run -test` 证明、切换 generation 并重启 Xray、做运行代证明与健康探测。
+控制端把 `snapshot.json`、`rules.json`、`devices.json`、`run.json` 以 `bundle-<snapshot>-<attempt>/` 提交到 `INBOX_DIR`（以 `bundle.json` 为提交标记）。timer 触发 `UNIT_PREFIX-apply.service`，它执行 `bin/apply.sh --published`；apply 每次最多领取一个已提交 bundle，校验全部输入与摘要、用 `core/build.jq` 生成候选、`xray run -test` 证明、切换 generation 并重启 Xray、做运行代证明与同轮比分。
 
-每个 generation 目录除 `config.json`、`meta.json` 外还保存本次 bundle 的 `rules.json`（0400），健康探测用**本 generation** 的池计划逐成员判断结果：每个启用池的成员通过一次性隔离 Xray 的独立回环 SOCKS inbound 探测，relay 成员按 `dialerProxy` 带上 hop。单成员失败不影响同池其它成员；阈值 `1→1、2→1、3→2、4→2`，可用成员数达到阈值即通过，低于阈值返回 1 并回滚；只有可证明的 fail-closed 空池才提交 `applied-degraded`。并发 worker 受 `HEALTH_PROBE_WORKERS`（默认 2，范围 1..8）限制，`HEALTH_TIMEOUT` 预算覆盖预处理、端口选择、Xray 启动与探测。输出中除 `HEALTH/POOLS/PROTECTED/UNVERIFIED` 外，逐成员有 `MEMBER <pool> <tag> status=... code=...`、逐池有 `SITE <name> mode=... path=... status=... available=N required=M`。失败/降级时的完整状态行保存在 `STATE_DIR/diagnostics/health-last.log` 作为证据（guard 的只读 tick 不写）。
+每个 generation 目录除 `config.json`、`meta.json` 外还保存本次 bundle 的 `rules.json`（0400），用于记录该代构建时的池计划。切换前设备在私有目录里把候选路径与本代在用池成员（含订阅已移除的成员）合成同轮测量计划，同路径只测一次，再按同一组池等权汇总请求成功率、延迟与吞吐。只有候选严格高于在用基线才切换；平分或更低保留在用版本并写 `skipped` 回执（`error` 为空、`stage` 为 `score-not-higher`、顶层带 `comparison`）。采样不完整无法比较时按 `measure-failed` 终止，不切换。运行进程只做归属证明（pid/starttime/argv/配置摘要/监听 socket inode），网络质量不再否决或回滚已运行代。
 
 检查结果：
 
@@ -167,14 +167,16 @@ systemd-analyze verify /etc/systemd/system/proxy-package.service \
 
 ## 8. 升级
 
+普通升级在**新包**目录执行：
+
 ```
 bin/upgrade.sh --source . --prefix /opt/proxy-manager --dry-run
 bin/upgrade.sh --source . --prefix /opt/proxy-manager
 ```
 
-升级只替换 `core/`、`schema/`、`platform/`、`bin/`、`lib/` 与 `VERSION`；`STATE_DIR`、`INBOX_DIR`、`PREFIX/config/package.conf` 与随包二进制保持不变。升级不重启 guard、timer 或 Xray；需要立即生效时显式 `systemctl restart` 对应 unit。事务、退出码与手工回滚见 `docs/UPGRADE.md`。
+升级入口是新包的 `bin/upgrade.sh --source . --prefix PREFIX`。升级替换包交付的代码、随包文档、配置示例与 schema（含 `contract/`、`docs/`、`tests/`、`licenses/`、`VERSION`、`MANIFEST.sha256`），并删除旧安装里属于本包但新包已不再交付且身份仍匹配的文件；`STATE_DIR`、`INBOX_DIR`、`PREFIX/config/package.conf` 与随包二进制保持不变，旧配置里已废止的 `HEALTH_TIMEOUT`/`APPLY_SETTLE_SECONDS` 仍被接受并忽略。升级不重启 guard、timer 或 Xray；需要立即生效时显式 `systemctl restart` 对应 unit。事务、退出码与手工回滚见 `docs/UPGRADE.md`。
 
-从旧布局（二进制写在 `/usr/bin/jq`、`/usr/local/bin/xray` 等系统路径）迁到包内目录不走 upgrade：upgrade 只换代码。按 §5 用同一份配置重跑
+从旧布局（二进制写在 `/usr/bin/jq`、`/usr/local/bin/xray` 等系统路径）迁到包内目录不走 upgrade：upgrade 只替换包文件，不做路径搬移。这类旧布局按 §5 用同一份配置执行一次
 
 ```
 bin/install.sh --config PREFIX/config/package.conf --device DEVICE_ID --update-units
@@ -197,7 +199,7 @@ bin/uninstall.sh
 每个写操作先留下足以判定当前状态的记录，再改文件；不确定时不假装成功。
 
 - 安装：manifest 校验、键集合校验与可执行文件探测都在首次写入之前完成，失败即退出且不写入。锁本身需要一个已存在的文件，因此 `STATE_DIR` 与其空的 `apply.lock` 是唯一在锁外创建的对象（同样记入事务日志，锁拿不到时在回滚中删除）；其余一切都在锁内。取得 `state/apply.lock` 之后，目录创建、权限修改、每个新文件/替换文件、sync-mode 与状态写入、以及新建 unit 的 `enable --now` 都记录在事务日志里；任一步失败按逆序回滚（删新文件与新目录、恢复被替换字节与旧权限、停用本次启动的 unit、恢复被接管 unit 的 drop-in 与服务状态），回滚无法证明完成时会保留事务日志并明确报告。发布阶段只写不存在或字节相同的 **本安装已记录** 目标；字节相同但记录里没有的文件不会被自动收编，需要先人工删除（或显式 `--adopt-service` / `--adopt-base`）。唯一例外是配置迁移：已安装的 `config/package.conf` 与本次来源逐字节相同、只是缺少随包二进制路径的渲染时，安装器带备份替换它（失败按事务日志恢复原文），这也是旧布局就地迁移的路径。
-- apply：`core/apply-v11.sh` 在替换运行期配置之前先落 `state/pending.json` 屏障，替换后用 `xray run -test` 与一次健康探测判定；失败时恢复上一份可用字节，无法确认时保留 pending 并写入明确的未确认状态。`pending=true` 期间不领取新发布。
+- apply：`core/apply-v11.sh` 在替换运行期配置之前先落 `state/pending.json` 屏障，替换后做 `xray -test` 与运行代归属证明；失败时恢复上一份可用字节，无法确认时保留 pending 并写入明确的未确认状态。`pending=true` 期间不领取新发布。
 - 升级：先备份到 `STATE_DIR/upgrade-backup/<token>/tree/` 并写 `manifest.before`，再逐文件替换；任一步失败按 `manifest.before` 回放、删除本次新增文件并重新哈希。退出码 0 成功、1 拒绝（除锁外未写）、2 已回滚并验证、3 回滚未确认（备份与两份 manifest 保留待查）。
 - 拒绝类失败：`install.sh` 与服务脚本的 1 号退出码都在未改动状态下产生；出现 1 时应先修正前置条件，不要重复强制运行。
 - 不可确认的回滚：不得当作已恢复处理。按保留的备份与 manifest 人工比对盘上字节，确认一致后再继续。

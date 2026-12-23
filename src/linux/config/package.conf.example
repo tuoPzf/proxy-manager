@@ -88,24 +88,18 @@ XRAY_UNIT=xray.service
 # UNIT_PREFIX-apply.service (oneshot apply), UNIT_PREFIX.timer (inbox poller).
 UNIT_PREFIX=proxy-package
 
-# Platform adapter below PREFIX/platform/ that supplies health and reload.
+# Platform adapter below PREFIX/platform/ that supplies the transaction hooks.
 PLATFORM=linux
 
 # Guard cadence in seconds (also rendered into the guard unit as --tick).
 GUARD_TICK=300
-
-# Per-probe timeout in seconds handed to core/check-pools.sh.
-HEALTH_TIMEOUT=60
-
-# Seconds between installing a candidate config and the health probe.
-APPLY_SETTLE_SECONDS=10
 
 # Probe ports are taken from this contiguous high-port window
 # [START, END). The sampler skips live listeners and OS-reserved ports.
 SAMPLE_PORT_WINDOW_START=18000
 SAMPLE_PORT_WINDOW_END=30000
 
-# HEALTH_PORT is deliberately not a key: the health port is a device property
-# (health_port in devices.json) and the built-in inbound in the Xray config.
-# core/apply.sh reads it from the device entry; check-pools.sh reads it from the
-# pm-health-socks inbound. There is nothing to configure here.
+# HEALTH_PORT is deliberately not a key: the reserved listener port is a device
+# property (health_port in devices.json) and the built-in inbound in the Xray
+# config. The transaction reads it from the device entry. There is nothing to
+# configure here.

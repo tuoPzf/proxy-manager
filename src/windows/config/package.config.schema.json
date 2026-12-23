@@ -107,8 +107,7 @@
       "additionalProperties": false,
       "properties": {
         "poll_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 300},
-        "health_interval_seconds": {"type": "integer", "x-kind": "int", "minimum": 30, "maximum": 86400},
-        "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 5, "maximum": 3600}
+        "health_interval_seconds": {"type": "integer", "x-kind": "int", "minimum": 30, "maximum": 86400}
       }
     },
     "apply": {
@@ -116,19 +115,7 @@
       "additionalProperties": false,
       "properties": {
         "jq_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 5000, "maximum": 600000},
-        "health_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 600},
-        "health_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000},
         "xray_test_timeout_ms": {"type": "integer", "x-kind": "int", "minimum": 1000, "maximum": 1800000}
-      }
-    },
-    "health": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "probe_timeout_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 3600},
-        "probe_max_seconds": {"type": "integer", "x-kind": "int", "minimum": 1, "maximum": 120},
-        "retry_delay_seconds": {"type": "integer", "x-kind": "int", "minimum": 0, "maximum": 60},
-        "latency_codes": {"type": "array", "x-kind": "codes", "minItems": 1, "items": {"type": "integer", "minimum": 100, "maximum": 599}}
       }
     },
     "inbox": {

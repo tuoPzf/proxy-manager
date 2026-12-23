@@ -4,8 +4,9 @@
 #   apply.sh --published [--dry-run] [--measurements FILE] [--out FILE]
 #
 # The transaction itself is core/apply-v11.sh: one exclusive flock over
-# state/apply.lock, reconcile -> claim -> verify -> generation -> pending ->
-# activate -> restart -> verify -> health -> commit, with receipts and rollback.
+# state/apply.lock, reconcile -> claim -> verify -> dedupe -> measure -> compare
+# -> generation -> pending -> activate -> restart -> verify -> commit, with
+# receipts and rollback.
 # This script only loads config/package.conf, binds the transaction to the
 # device id written at install time, and exports the Linux hook environment.
 #
@@ -95,15 +96,10 @@ export SAMPLE_PORT_WINDOW_END=$SAMPLE_PORT_WINDOW_END
 # The transaction is bound to the install-time device id; platform_measure uses
 # it to select the device entry (health port, DNS) it probes from.
 export V11_DEVICE_ID=$device
-export V11_HEALTH_URL=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
 export V11_SERVICE_TIMEOUT=${V11_SERVICE_TIMEOUT:-90}
-export V11_HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-30}
+export V11_VERIFY_TIMEOUT=${V11_VERIFY_TIMEOUT:-30}
 export V11_XRAY_TARGET_ENV=$XRAY_TARGET_ENV
 export V11_SERVICE_STAT=$XRAY_SERVICE_STAT
-# The transaction keeps the health probe's pool status lines as evidence when a
-# candidate commits degraded or fails. The guard path never sets this, so a
-# read-only tick still writes nothing.
-export V11_HEALTH_EVIDENCE=$STATE_DIR/diagnostics
 # The params file has a single fixed key on Linux.
 export PM_REQUIRED_PARAM_KEYS=platform
 # Keep transaction temporaries off shared /tmp unless the operator set one.

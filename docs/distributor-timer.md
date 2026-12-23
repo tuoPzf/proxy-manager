@@ -26,7 +26,7 @@ ls -1 /var/lib/proxy-manager/distributor/publish/_inflight/*.json 2>/dev/null ||
 df -h /var/lib
 
 # 4) 逐设备 SSH 可达性（用配置里的 key 与 known_hosts；离线设备会让整轮 failed）
-ansible <device> -m ping        # 或直接 ssh 探测
+ssh -o BatchMode=yes <device> true   # 用配置里的 key 与 known_hosts 逐台探测
 ```
 
 预检结论只有两种：**可以启用**，或**先修干净**（有 `*.json` 屏障、有正在跑的轮次、磁盘将满）。
@@ -56,9 +56,11 @@ systemctl is-active proxy-distributor.service
 
 ## 3. 一轮跑多久
 
-- `controller.wait_apply`（默认 3600 秒）是**单批**等待设备回执的预算；
+- `controller.wait_apply`（默认 4200 秒）是**单批**等待设备回执的预算。设备侧整轮采样窗口是 3600 秒
+  （4 分片、每路径至多 60 秒并由整轮预算动态裁剪），所以 4200 秒里留了 600 秒给 SSH 提交、设备应用与回执轮询；
+  把 `wait_apply` 调低到 3600 秒以下会让正常采样轮次在回执前被截断；
 - `controller.parallel`（默认 3）决定并发批数；
-- 服务本身 `TimeoutStartSec=4h` 是硬上限。
+- 服务本身 `TimeoutStartSec=4h` 是硬上限（快照采样批次 + 全部设备分发批次合计）。
 
 四台设备、并发 3 的典型量级是十几分钟到一小时，不必然跑满 4 小时。
 不要用"服务还在 activating"判断卡死，先看 `pd-status` 的 `stage`。

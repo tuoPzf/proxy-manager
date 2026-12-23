@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stage-A test driver for the v1.1 contract core.
 
-Every test runs in its own sandbox under /tmp/opencode/v11-a-tests/<name> and
+Every test runs in its own sandbox under /tmp/opencode/v11-a-tests/<name>
+(set V11_TEST_BASE to move it) and
 prints one PASS/FAIL line per assertion. No device, service, or system path is
 touched: the transport, platform hooks and "service" are local fakes.
 
@@ -31,7 +32,7 @@ PUBLISHER = DISTRIBUTOR / 'platform' / 'posix' / 'publish-device-v11.sh'
 # a name resolved through PATH; the fake transport executes it locally.
 DEVICE_JQ = shutil.which('jq') or '/usr/bin/jq'
 LIBV11 = DISTRIBUTOR / 'lib' / 'v11'
-BASE = Path('/tmp/opencode/v11-a-tests')
+BASE = Path(os.environ.get('V11_TEST_BASE', '/tmp/opencode/v11-a-tests'))
 
 sys.path.insert(0, str(LIBV11))
 import publish  # noqa: E402
@@ -85,23 +86,45 @@ class Case:
             print('FAIL %s  %s' % (full, detail))
 
     # -- fixtures -------------------------------------------------------
-    def source(self, version=2, snap_hash=None, rules=b'{"schema_version":1}',
-               name='src'):
+    def source(self, version=2, snap_hash=None, rules=None, name='src',
+               nodes=None):
         src = self.root / name
         src.mkdir(exist_ok=True)
         snap_hash = snap_hash or ('%012x' % version)
+        if nodes is None:
+            # One candidate node whose address follows the version: a new
+            # version is a different joint path (the device measures and
+            # compares it against the active generation), while a redelivery
+            # of the same snapshot keeps the identical paths.
+            nodes = [{
+                'tag': 'n1', 'source_id': 's1', 'digest': '0' * 64,
+                'retained': True,
+                'outbound': {
+                    'tag': 'n1', 'protocol': 'vless',
+                    'settings': {'vnext': [{
+                        'address': '192.0.2.%d' % version, 'port': 443,
+                        'users': [{'id': '11111111-1111-4111-8111-111111111111',
+                                   'encryption': 'none'}]}]},
+                    'streamSettings': {'network': 'tcp'}}}]
         snapshot = {
             'schema_version': 1,
             'snapshot_id': 'v%d-%s' % (version, snap_hash),
             'version': version,
             'content_hash': snap_hash,
             'generated_at': '2026-11-30T00:00:00Z',
-            'nodes': [],
+            'nodes': nodes,
         }
         (src / 'snapshot.json').write_text(json.dumps(snapshot, separators=(',', ':')) + '\n')
+        if rules is None:
+            rules = json.dumps({
+                'schema_version': 1,
+                'default_pool': {'name': 'auto', 'take': 1},
+                'pools': [],
+            }, separators=(',', ':')).encode()
         (src / 'rules.json').write_bytes(rules + b'\n')
         (src / 'run.json').write_text(json.dumps(
-            {'version': version, 'total_nodes': 0, 'batches': 0, 'selected_nodes': 0},
+            {'version': version, 'total_nodes': len(nodes), 'batches': 0,
+             'selected_nodes': len(nodes)},
             separators=(',', ':')) + '\n')
         return src
 
@@ -157,7 +180,7 @@ class Case:
               base=None, params=None, hooks=None):
         env = dict(os.environ)
         env.pop('PM_FAIL_AT', None)
-        for key in ('FAKE_RESTART', 'FAKE_VERIFY', 'FAKE_HEALTH', 'FAKE_STOP',
+        for key in ('FAKE_RESTART', 'FAKE_VERIFY', 'FAKE_STOP',
                     'FAKE_MATERIALIZE', 'FAKE_FAIL_ATTEMPT', 'FAKE_MATERIALIZE_LOG'):
             env.pop(key, None)
         if extra:
@@ -398,10 +421,6 @@ def bind_ro(source, target):
         raise RuntimeError('remount reported ok but %s is writable' % target)
 
 
-def boot_id():
-    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-
-
 def shell_quote(text):
     return shlex.quote(text)
 
@@ -485,23 +504,6 @@ def restart_crash_hooks(case):
     if not path.exists():
         path.write_text(RESTART_CRASH_HOOKS % {'hooks': str(HOOKS)})
     return path
-
-
-def run_unprivileged(command):
-    """Run *command* as an unprivileged user; the uid must not be root so that
-    kill(2) answers EPERM. Uses whichever of setpriv/runuser/su exists."""
-    candidates = [
-        ['setpriv', '--reuid=65534', '--regid=65534', '--clear-groups', 'sh', '-c', command],
-        ['runuser', '-u', 'nobody', '--', 'sh', '-c', command],
-        ['su', 'nobody', '-s', '/bin/sh', '-c', command],
-    ]
-    for argv in candidates:
-        if shutil.which(argv[0]) is None:
-            continue
-        done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if done.returncode == 0 or b'not permitted' in done.stderr:
-            return done
-    raise RuntimeError('no unprivileged runner available (need setpriv/runuser/su)')
 
 
 # ------------------------------------------------------------------ digest
@@ -772,6 +774,31 @@ def test_receipt(case):
                .stdout.strip() == b'rc=0')
     case.check('barrier-idempotent',
                len(list((case.root / 'state' / 'barriers').glob(a4))) == 1)
+
+    # declared_bundle_digest is written only on failed/invalid-bundle and is
+    # validated exactly like bundle/local digests.
+    declared = 'sha256:' + 'c' * 64
+    a5 = att('receipt-declared')
+    dwrite = ('pm_receipt_write "$STATE" %s v1-bbbbbbbbbbbb dev1 %s "%s" '
+              '"" "" "" verify %s; echo rc=$?')
+    out = case.reader(common + (dwrite % (a5, 'failed', 'invalid-bundle', declared)))
+    case.check('declared-write', out.stdout.strip() == b'rc=0',
+               out.stdout.decode() + out.stderr.decode())
+    case.check('declared-validate', case.reader(
+        common + 'pm_receipt_validate "$STATE/receipts/%s.json"; echo rc=$?' % a5)
+        .stdout.strip() == b'rc=0')
+    stored = json.loads((folder / (a5 + '.json')).read_text())
+    case.check('declared-field', stored.get('declared_bundle_digest') == declared,
+               str(stored))
+    for label, result, err, bad in (
+            ('declared-success', 'applied', '', declared),
+            ('declared-other-error', 'failed', 'conflict', declared),
+            ('declared-malformed', 'failed', 'invalid-bundle', 'sha256:nope')):
+        a6 = att('receipt-declared-bad-' + label)
+        out = case.reader(common + (dwrite % (a6, result, err, bad)))
+        case.check(label + '/refused', out.stdout.strip() == b'rc=2' and
+                   not (folder / (a6 + '.json')).exists(),
+                   out.stdout.decode() + out.stderr.decode())
 
 
 # ------------------------------------------------------------------- state
@@ -1179,15 +1206,6 @@ def test_runtime_failures(case):
     case.check('first-unknown-freeze', c.exists('state/freeze'))
     case.check('first-unknown-gen-kept', c.state_text('active') is not None)
 
-    # degraded health -> applied-degraded
-    c = sandbox('runtime-degraded')
-    src = c.source(version=2)
-    c.publish(src, 'ffffffff-0000-4000-8000-000000000006')
-    r = c.apply(extra={'FAKE_HEALTH': 'degraded'})
-    case.check('degraded-exit', r.returncode == 0, r.stderr.decode())
-    case.check('degraded-applied', c.state_json('applied.json')['result'] == 'applied-degraded')
-    case.check('degraded-receipt', c.receipt(
-        'ffffffff-0000-4000-8000-000000000006')['result'] == 'applied-degraded')
 
 
 # ------------------------------------------------------------------- ENOSPC
@@ -1314,15 +1332,59 @@ def test_publisher(case):
     # tampered after publish: device re-verification rejects on claim
     c = sandbox('publisher-tamper')
     src = c.source(version=2)
-    c.publish(src, 'dddddddd-0000-4000-8000-000000000004')
-    target = c.root / 'inbox' / 'bundle-v2-000000000002-dddddddd-0000-4000-8000-000000000004'
+    tamper_attempt = 'dddddddd-0000-4000-8000-000000000004'
+    tamper_record = c.publish(src, tamper_attempt)
+    target = c.root / 'inbox' / ('bundle-v2-000000000002-' + tamper_attempt)
+    tamper_manifest = json.loads((target / 'bundle.json').read_text())
     (target / 'rules.json').write_text('{"schema_version":1,"tampered":true}\n')
     r = c.apply()
+    tamper_receipt = c.receipt(tamper_attempt)
     case.check('tamper-exit', r.returncode == 1, r.stdout.decode())
-    case.check('tamper-receipt', c.receipt(
-        'dddddddd-0000-4000-8000-000000000004')['error'] == 'invalid-bundle')
+    case.check('tamper-receipt', tamper_receipt['error'] == 'invalid-bundle',
+               str(tamper_receipt))
     case.check('tamper-quarantine', c.exists(
         'state/quarantine/dddddddd-0000-4000-8000-000000000004'))
+    case.check('tamper-digest-null', tamper_receipt.get('bundle_digest') is None,
+               str(tamper_receipt))
+    case.check('tamper-declared-digest',
+               tamper_receipt.get('declared_bundle_digest') ==
+               tamper_manifest['bundle_digest'] == tamper_record['bundle_digest'],
+               str(tamper_receipt))
+    case.check('tamper-settles', publish.receipt_settles({
+        'schema': 1, 'device_id': 'dev1', 'attempt': tamper_attempt,
+        'snapshot_id': tamper_manifest['snapshot_id'],
+        'bundle_digest': tamper_manifest['bundle_digest']}, tamper_receipt))
+
+    # engine mismatch: the device recomputes with its own version, so the
+    # receipt carries a different recomputed digest but also the manifest's
+    # declared digest which still binds the attempt.
+    c = sandbox('publisher-engine-mismatch')
+    src = c.source(version=2)
+    mismatch_attempt = 'd0000000-0000-4000-8000-000000000004'
+    mismatch_record = c.publish(src, mismatch_attempt)
+    cmd = ['sh', str(APPLY),
+           '--state', str(c.root / 'state'), '--inbox', str(c.root / 'inbox'),
+           '--device', c.device, '--platform', 'linux', '--engine-version', 'eng2',
+           '--base', str(c.root / 'base.json'), '--params', str(c.root / 'params'),
+           '--hooks', str(HOOKS)]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env=dict(os.environ), timeout=60)
+    mismatch_receipt = c.receipt(mismatch_attempt)
+    case.check('mismatch-exit', r.returncode == 1, r.stdout.decode())
+    case.check('mismatch-receipt', mismatch_receipt.get('error') == 'invalid-bundle',
+               str(mismatch_receipt))
+    case.check('mismatch-recomputed-digest',
+               isinstance(mismatch_receipt.get('bundle_digest'), str) and
+               mismatch_receipt['bundle_digest'] !=
+               mismatch_receipt.get('declared_bundle_digest'),
+               str(mismatch_receipt))
+    case.check('mismatch-declared-digest',
+               mismatch_receipt.get('declared_bundle_digest') ==
+               mismatch_record['bundle_digest'], str(mismatch_receipt))
+    case.check('mismatch-settles', publish.receipt_settles({
+        'schema': 1, 'device_id': 'dev1', 'attempt': mismatch_attempt,
+        'snapshot_id': 'v2-000000000002',
+        'bundle_digest': mismatch_record['bundle_digest']}, mismatch_receipt))
 
     # attempt collision: same attempt for a different snapshot is refused
     c = sandbox('publisher-collision')
@@ -1421,10 +1483,13 @@ def test_measure(case):
     case.check('ok-receipt', (c.receipt(attempt) or {}).get('result') == 'applied',
                str(c.receipt(attempt)))
     measure = dict(line.split('=', 1) for line in mlog.read_text().splitlines() if '=' in line)
-    case.check('measure-work-is-verified-copy', '/work-' in measure.get('work', ''),
-               str(measure))
+    case.check('measure-work-is-comparison-copy',
+               '/.inputs-' in measure.get('work', '') and
+               measure.get('work', '').endswith('/compare'), str(measure))
     case.check('measure-out-is-attempt-scoped',
                measure.get('out', '').endswith('/state/measurements-%s.json' % attempt),
+               str(measure))
+    case.check('measure-published-kept', measure.get('published') == 'yes',
                str(measure))
     materialize = dict(line.split('=', 1)
                        for line in matlog.read_text().splitlines() if '=' in line)
@@ -1550,14 +1615,18 @@ def test_same_generation(case):
     case.apply()
     applied = case.state_json('applied.json')
     gen = applied['gen']
-    # redelivery of the identical bundle whose run-generation proof now fails:
-    # the generation is reused, no rollback target exists, so the attempt is
-    # reported failed/unknown without switching away from the committed one.
+    # redelivery of the identical bundle whose run-generation proof fails:
+    # dedupe falls through to the same-round comparison, where the identical
+    # active path ties the candidate and the running generation is kept.
     case.publish(src, 'bbbbbbbb-0000-4000-8000-000000000002')
     r = case.apply(extra={'FAKE_VERIFY': 'fail'})
-    case.check('same-gen-exit', r.returncode == 1, r.stdout.decode())
-    case.check('same-gen-receipt', case.receipt(
-        'bbbbbbbb-0000-4000-8000-000000000002')['error'] == 'unknown')
+    case.check('same-gen-exit', r.returncode == 0, r.stdout.decode())
+    rj = case.receipt('bbbbbbbb-0000-4000-8000-000000000002') or {}
+    case.check('same-gen-keep', rj.get('result') == 'skipped' and
+               rj.get('error') is None and rj.get('stage') == 'score-not-higher' and
+               rj.get('gen') == gen and
+               (rj.get('comparison') or {}).get('decision') == 'keep',
+               str(rj))
     case.check('same-gen-no-freeze', not case.exists('state/freeze'))
     case.check('same-gen-active-kept', case.state_text('active') == gen)
     case.check('same-gen-applied-kept', case.state_json('applied.json')['gen'] == gen)
@@ -2590,26 +2659,89 @@ def test_digest_inputs(case):
 
 
 def test_degraded_round(case):
-    """a degraded round is re-proved before health is re-evaluated."""
+    """Same-round comparison: only a strictly higher candidate applies; a tie
+    keeps the active generation and records skipped/score-not-higher with a
+    top-level comparison, null error and the active generation."""
     global SUITE
-    SUITE = 'degraded-round'
-    src = case.source(version=2)
-    case.publish(src, 'a3000000-0000-4000-8000-000000000001')
-    r = case.apply(extra={'FAKE_HEALTH': 'degraded'})
-    case.check('degraded-first', r.returncode == 0 and
-               case.state_json('applied.json')['result'] == 'applied-degraded')
-    case.publish(src, 'a3000000-0000-4000-8000-000000000002')
-    r = case.apply(extra={'FAKE_VERIFY': 'fail'})
-    case.check('degraded-reproof-fails', r.returncode == 1, r.stdout.decode())
-    case.check('degraded-no-success-receipt', case.receipt(
-        'a3000000-0000-4000-8000-000000000002')['error'] == 'unknown')
-    case.check('degraded-applied-kept',
-               case.state_json('applied.json')['result'] == 'applied-degraded')
-    case.publish(src, 'a3000000-0000-4000-8000-000000000003')
-    r = case.apply()
-    case.check('degraded-healthy', r.returncode == 0 and b'applied' in r.stdout and
-               b'skipped' not in r.stdout, r.stdout.decode())
-    case.check('degraded-upgraded', case.state_json('applied.json')['result'] == 'applied')
+    SUITE = 'comparison-round'
+    c = sandbox('comparison-apply')
+    src = c.source(version=2)
+    c.publish(src, 'a3000000-0000-4000-8000-000000000001')
+    r = c.apply()
+    case.check('first-applied', r.returncode == 0, r.stderr.decode())
+    first = c.receipt('a3000000-0000-4000-8000-000000000001') or {}
+    case.check('first-comparison', (first.get('comparison') or {}).get('decision') == 'apply',
+               str(first))
+    active_gen = c.state_text('active')
+    # Same node path in a new snapshot version: the union retests the path once
+    # and equal scores keep the running generation.
+    same_nodes = json.loads((src / 'snapshot.json').read_text())['nodes']
+    keep_src = c.source(version=3, nodes=same_nodes, name='src-keep')
+    c.publish(keep_src, 'a3000000-0000-4000-8000-000000000002')
+    r = c.apply()
+    case.check('keep-exit', r.returncode == 0, r.stdout.decode() + r.stderr.decode())
+    keep = c.receipt('a3000000-0000-4000-8000-000000000002') or {}
+    comparison = keep.get('comparison') or {}
+    case.check('keep-result', keep.get('result') == 'skipped' and
+               keep.get('error') is None, str(keep))
+    case.check('keep-stage', keep.get('stage') == 'score-not-higher', str(keep))
+    case.check('keep-gen', keep.get('gen') == active_gen, str(keep))
+    case.check('keep-comparison',
+               set(comparison) == {'candidate', 'current', 'decision'} and
+               comparison.get('decision') == 'keep' and
+               comparison.get('candidate') == comparison.get('current'),
+               str(comparison))
+    case.check('keep-active-kept', c.state_text('active') == active_gen)
+    case.check('keep-applied-kept',
+               c.state_json('applied.json')['attempt'] ==
+               'a3000000-0000-4000-8000-000000000001')
+    case.check('keep-output', b'skipped:score-not-higher' in r.stdout, r.stdout.decode())
+    case.check('keep-no-freeze', not c.exists('state/freeze'))
+    # A crash after the keep receipt but before cleanup is recoverable: all six
+    # receipt identity fields agree with the claim record (bound to the kept
+    # active generation), so reconcile drops the scene without freezing.
+    crash = sandbox('comparison-keep-crash')
+    csrc = crash.source(version=2)
+    crash.publish(csrc, 'a3000000-0000-4000-8000-000000000010')
+    r = crash.apply()
+    case.check('keep-crash-first', r.returncode == 0, r.stderr.decode())
+    cactive = crash.state_text('active')
+    same2 = json.loads((csrc / 'snapshot.json').read_text())['nodes']
+    crash.publish(crash.source(version=3, nodes=same2, name='keep2'),
+                  'a3000000-0000-4000-8000-000000000011')
+    r = crash.apply(extra={'PM_FAIL_AT': 'cleanup'})
+    case.check('keep-crash-killed', r.returncode < 0, 'rc=%d' % r.returncode)
+    rj = crash.receipt('a3000000-0000-4000-8000-000000000011') or {}
+    case.check('keep-crash-receipt',
+               rj.get('result') == 'skipped' and rj.get('error') is None and
+               rj.get('stage') == 'score-not-higher' and rj.get('gen') == cactive and
+               (rj.get('comparison') or {}).get('decision') == 'keep', str(rj))
+    r = crash.apply(mode='--reconcile-only')
+    case.check('keep-crash-reconcile', r.returncode == 0, r.stderr.decode())
+    case.check('keep-crash-no-freeze', not crash.exists('state/freeze'))
+    case.check('keep-crash-scene-clean',
+               not crash.exists('state/claim.json') and
+               not any(crash.root.glob('inbox/claimed-*')) and
+               not any(crash.root.glob('state/work-*')))
+    case.check('keep-crash-receipt-kept',
+               (crash.receipt('a3000000-0000-4000-8000-000000000011') or {})
+               .get('result') == 'skipped')
+    case.check('keep-crash-active-kept', crash.state_text('active') == cactive)
+    # An incomplete sample cannot be compared: failed/measure-failed, no switch.
+    nxt = c.source(version=4, name='src-incomplete')
+    c.publish(nxt, 'a3000000-0000-4000-8000-000000000003')
+    incomplete = json.dumps([{'tag': 'probe-0', 'measured': False,
+                              'eligible': False, 'reliability': 0,
+                              'rtt': None, 'speed': None, 'country': '',
+                              'sites': {}}], separators=(',', ':'))
+    r = c.apply(extra={'FAKE_MEASURE_BODY': incomplete})
+    case.check('incomplete-exit', r.returncode == 1, r.stdout.decode())
+    bad = c.receipt('a3000000-0000-4000-8000-000000000003') or {}
+    case.check('incomplete-receipt', bad.get('result') == 'failed' and
+               bad.get('error') == 'measure-failed', str(bad))
+    case.check('incomplete-no-switch', c.state_text('active') == active_gen)
+    case.check('incomplete-no-generation',
+               len(list((c.root / 'state' / 'generations').iterdir())) == 1)
 
 
 def test_p2(case):
@@ -3693,9 +3825,6 @@ def test_recovery_receipt_strict(case):
     SUITE = 'recovery-strict'
     gen_old = '1111111111111111'
     gen_new = '2222222222222222'
-    snap = 'v2-000000000002'
-    bundle = 'sha256:' + 'a' * 64
-    local = 'sha256:' + 'b' * 64
 
     def scene(tag, attempt, override):
         c = sandbox('strict-' + tag)
@@ -4515,7 +4644,7 @@ def test_publish_device_lock(case):
     # blocked by another device's holder.
     c = sandbox('device-lock-other-device')
     src = c.source(version=2)
-    other = dict(publish.load_devices(str(c.inventory(device='dev2')))['devices'][0])
+    publish.load_devices(str(c.inventory(device='dev2')))
     publish._ensure_dir_chain_durable(c.root / 'out' / '_inflight')
     with publish.device_lock(str(c.root / 'out'), 'dev2'):
         record = c.publish(src, att('lock-4'))
@@ -5890,6 +6019,150 @@ def test_relay_and_filter(case):
                '%d < %d' % (udp_index, site_index))
 
 
+def test_doctor_sources(case):
+    """doctor reads source paths from sources.json, never a fixed default.url."""
+    global SUITE
+    SUITE = 'doctor-sources'
+    import base64
+    import platform as platform_module
+    root = case.root / 'doctor'
+    install = root / 'install'
+    state = install / 'state'
+    sources = state / 'sources'
+    for path, mode in ((install, 0o755), (state, 0o700), (sources, 0o700)):
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, mode)
+    for sub in ('vendor', 'core'):
+        (install / sub).mkdir()
+    validate = install / 'core' / 'validate.sh'
+    validate.write_text('#!/bin/sh\nexit 0\n')
+    validate.chmod(0o755)
+    for name in ('python3', 'jq', 'ssh', 'scp', 'flock'):
+        stub = install / 'vendor' / name
+        stub.write_text('#!/bin/sh\nexit 0\n')
+        stub.chmod(0o755)
+    userinfo = base64.urlsafe_b64encode(b'aes-128-gcm:secret').decode().rstrip('=')
+    link = 'ss://%s@example.com:443#node1' % userinfo
+    curl = install / 'vendor' / 'curl'
+    curl.write_text('#!/bin/sh\ncat >/dev/null 2>&1 || true\n'
+                    "printf '%%s\\n' '%s'\nprintf '%%s' 200\n" % link)
+    curl.chmod(0o755)
+    arch = {'x86_64': 'amd64', 'amd64': 'amd64',
+            'aarch64': 'arm64', 'arm64': 'arm64'}.get(
+                platform_module.machine().lower())
+    if arch:
+        xray = install / 'vendor' / ('xray-' + arch)
+        xray.write_text('#!/bin/sh\nexit 0\n')
+        xray.chmod(0o755)
+    for name, body in (('devices.json', '{"schema_version":1,"devices":[]}\n'),
+                       ('rules.json', '{}\n'), ('known_hosts', '')):
+        path = install / name
+        path.write_text(body)
+        path.chmod(0o600)
+    cfg_path = install / 'config.json'
+    config = json.loads((DISTRIBUTOR / 'config' / 'config.example.json').read_text())
+    config['install'].update(root=str(install), state=str(state),
+                             config=str(cfg_path), units=str(install / 'units'))
+    config['python'] = sys.executable
+    config['controller']['devices_file'] = str(install / 'devices.json')
+    config['controller']['rules_file'] = str(install / 'rules.json')
+    config['engine']['shell'] = '/bin/sh'
+    config['sources']['private_dir'] = str(sources)
+    config['transport']['ssh']['known_hosts'] = str(install / 'known_hosts')
+    config['platform']['linux']['package_root'] = str(install / 'pkg-linux')
+    config['local_temp'] = str(root)
+    cfg_path.write_text(json.dumps(config) + '\n')
+    cfg_path.chmod(0o600)
+
+    def doctor():
+        result = subprocess.run([sys.executable, '-B',
+                                 str(DISTRIBUTOR / 'bin' / 'doctor'),
+                                 '--config', str(cfg_path), '--skip-remote'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=60)
+        return result, (result.stdout + result.stderr).decode('utf-8', 'replace')
+
+    def registry(entries):
+        path = sources / 'sources.json'
+        path.write_text(json.dumps({'schema': 1, 'sources': entries},
+                                   indent=2, sort_keys=True) + '\n')
+        os.chmod(path, 0o600)
+
+    def url_file(name, secret):
+        path = sources / name
+        path.write_text('https://sub.example.com/' + secret + '\n')
+        os.chmod(path, 0o600)
+        return path
+
+    def entry(name, enabled=True):
+        return {'enabled': enabled, 'url_file': str(sources / name)}
+
+    # Multi-source <id>.url layout: the absent legacy default.url is not an error.
+    ids = ('alpha', 'beta', 'gamma', 'delta')
+    for ident in ids:
+        url_file(ident + '.url', 'secret-' + ident)
+    registry({ident: entry(ident + '.url') for ident in ids})
+    result, text = doctor()
+    case.check('multi/exit', result.returncode == 0, text)
+    case.check('multi/no-default-url', b'PROBLEM' not in result.stdout, text)
+    case.check('multi/no-secret', 'secret-' not in text, text)
+
+    # Disabled sources are skipped like the fetch stage; their file may be absent.
+    registry({'alpha': entry('alpha.url'),
+              'disabled': entry('missing-disabled.url', enabled=False)})
+    result, text = doctor()
+    case.check('disabled/exit', result.returncode == 0, text)
+    case.check('disabled/missing-ignored', b'PROBLEM' not in result.stdout, text)
+
+    # Explicit url_file path need not equal <id>.url; stale legacy files are ignored.
+    url_file('explicit-file.url', 'secret-explicit')
+    stale = url_file('default.url', 'secret-stale')
+    os.chmod(stale, 0o644)
+    registry({'alias': entry('explicit-file.url')})
+    result, text = doctor()
+    case.check('explicit/exit', result.returncode == 0, text)
+    case.check('explicit/no-secret', 'secret-' not in text, text)
+    stale.unlink()
+
+    # Legacy single-source default.url layout (enabled defaults to true).
+    url_file('default.url', 'secret-legacy')
+    registry({'default': {'url_file': str(sources / 'default.url')}})
+    result, text = doctor()
+    case.check('legacy/exit', result.returncode == 0, text)
+    case.check('legacy/no-secret', 'secret-' not in text, text)
+
+    # Missing enabled file is reported without echoing URL contents.
+    registry({'alpha': entry('alpha.url'),
+              'gone': entry('gone.url')})
+    result, text = doctor()
+    case.check('missing/exit', result.returncode != 0, text)
+    case.check('missing/token', b'source-file-missing-gone' in result.stdout, text)
+    case.check('missing/no-secret', 'secret-' not in text, text)
+
+    # A non-private .url file is caught even when it is not default.url.
+    os.chmod(sources / 'alpha.url', 0o644)
+    registry({'alpha': entry('alpha.url')})
+    result, text = doctor()
+    case.check('perms/exit', result.returncode != 0, text)
+    case.check('perms/token', b'sources-file-permissions' in result.stdout, text)
+    os.chmod(sources / 'alpha.url', 0o600)
+
+    # url_file outside the private directory is refused; its value is not echoed.
+    registry({'escape': {'enabled': True,
+                         'url_file': str(sources / '..' / 'escape.url')}})
+    result, text = doctor()
+    case.check('invalid-path/exit', result.returncode != 0, text)
+    case.check('invalid-path/token',
+               b'invalid-source-file-escape' in result.stdout, text)
+    case.check('invalid-path/no-echo', b'escape.url' not in result.stdout, text)
+
+    # Real runtime requires a boolean enabled value.
+    registry({'alpha': {'enabled': 'yes', 'url_file': str(sources / 'alpha.url')}})
+    result, text = doctor()
+    case.check('enabled-type/exit', result.returncode != 0, text)
+    case.check('enabled-type/token', b'invalid-sources-json' in result.stdout, text)
+
+
 TESTS = [
     test_digest,    test_lock,
     test_receipt,
@@ -5963,6 +6236,7 @@ TESTS = [
     test_dirchain_boundaries,
     test_build_conventional_outbounds,
     test_relay_and_filter,
+    test_doctor_sources,
 ]
 
 

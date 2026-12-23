@@ -1,15 +1,11 @@
-# One device-local ordering shared by every pool: the same three weights the
-# POSIX device ranking uses (0.4 latency, 0.4 speed, 0.2 reliability). This is
-# the final stage of the measurement; build.jq consumes its output and its
-# score field. An input with no eligible row is an error, not an empty pool: the
-# caller records a failed measurement and the running service is left alone.
-map(select(.eligible)) as $good |
-if ($good | length) == 0 then error("no eligible measurements; keep current config") else
-($good | map(.rtt) | min) as $br |
-($good | map(.speed) | max) as $bs |
-map(if .eligible then . + {score: (
-    0.4 * (.rtt / $br) +
-    0.4 * ($bs / .speed) +
-    0.2 * (1 / ([.reliability, 0.1] | max)))} else . end) |
-sort_by(if .eligible then [0, .score] else [1, 0] end)
-end
+# One device-local ordering shared by every pool: the same bounded 0..100
+# quality the comparison and the POSIX device ranking use (60 reliability,
+# 25 latency, 15 throughput). Higher is better; this is the final stage of
+# the measurement and build.jq consumes its output and its score field. A
+# complete weak-network sample may have no eligible row.
+def quality:
+  60 * .reliability
+  + 25 / (1 + .rtt / 0.5)
+  + 15 / (1 + 1048576 / .speed);
+map(if .eligible == true then . + {score: quality} else . end)
+| sort_by(if .eligible == true then [0, -(.score // 0), (.tag // "")] else [1, 0, ""] end)

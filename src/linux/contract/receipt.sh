@@ -14,9 +14,11 @@
 # record attempts that must not be re-published; they block only that attempt.
 #
 # Result vocabulary (top level):
-#   applied            switch committed, run generation proven, health ok
-#   applied-degraded   committed and proven, health reported degraded (exit 2)
-#   skipped            identical snapshot+digests and the run generation proved
+#   applied            switch committed, run generation proven
+#   applied-degraded   legacy value still accepted for existing state and
+#                      receipts; the current engine never produces it
+#   skipped            identical snapshot+digests and the run generation proved, or
+#                      the candidate did not score strictly higher (with comparison)
 #   failed             any non-committed outcome; ``error`` carries the reason
 #   disabled           the device entry says enabled=false
 #
@@ -114,8 +116,25 @@ pm_receipt_validate() { # FILE
         ((.error==null) or ((.error|type)=="string" and (.error|test("^[a-z][a-z0-9-]{0,63}$")))) and
         ((.result!="failed") or ((.error|type)=="string")) and
         ((.result=="failed") or (.error==null)) and
+        ((.comparison == null) or
+         ((.comparison|type)=="object" and
+          ((.comparison|keys)==["candidate","current","decision"]) and
+          ((.comparison.candidate|type)=="number") and
+          ((.comparison.current|type)=="number") and
+          .comparison.candidate >= 0 and .comparison.candidate <= 100 and
+          .comparison.current >= 0 and .comparison.current <= 100 and
+          .comparison.decision == (if .comparison.candidate > .comparison.current
+                                   then "apply" else "keep" end) and
+          (.result=="failed" or
+           (if .comparison.candidate > .comparison.current
+            then ([.result]|inside(["applied","applied-degraded"]))
+            else (.result=="skipped" and ((.gen|type)=="string") and
+                  .stage=="score-not-higher") end)))) and
+        ((.stage!="score-not-higher") or (.comparison!=null)) and
         ((.gen==null) or ((.gen|type)=="string" and (.gen|test("^[0-9a-f]{16}$")))) and
         ((.bundle_digest==null) or ((.bundle_digest|type)=="string" and (.bundle_digest|test("^sha256:[0-9a-f]{64}$")))) and
+        ((.declared_bundle_digest==null) or ((.declared_bundle_digest|type)=="string" and (.declared_bundle_digest|test("^sha256:[0-9a-f]{64}$")))) and
+        ((.declared_bundle_digest==null) or ((.result=="failed") and (.error=="invalid-bundle"))) and
         ((.local_inputs_digest==null) or ((.local_inputs_digest|type)=="string" and (.local_inputs_digest|test("^sha256:[0-9a-f]{64}$")))) and
         ((.stage==null) or ((.stage|type)=="string" and (.stage|test("^[a-z-]{1,32}$")))) and
         ((.at|type)=="string" and (.at|test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")))
@@ -243,8 +262,11 @@ pm_receipt_conflict_note() { # STATE ATTEMPT KIND ATTEMPTED_FILE
     return 0
 }
 
-# pm_receipt_write_once STATE ATTEMPT SNAPSHOT DEVICE RESULT ERROR GEN BUNDLE_DIGEST LOCAL_INPUTS_DIGEST STAGE
+# pm_receipt_write_once STATE ATTEMPT SNAPSHOT DEVICE RESULT ERROR GEN BUNDLE_DIGEST LOCAL_INPUTS_DIGEST STAGE [DECLARED_BUNDLE_DIGEST]
 # 0 written, 3 already present (untouched), 1 write failure, 2 invalid input.
+# DECLARED_BUNDLE_DIGEST is the manifest's own digest recorded only on a
+# failed/invalid-bundle receipt; it is never a substitute for a verified
+# bundle_digest on any other outcome.
 pm_receipt_write() {
     _prw_state=$1
     _prw_attempt=$2
@@ -256,11 +278,20 @@ pm_receipt_write() {
     _prw_bundle=$8
     _prw_local=$9
     _prw_stage=${10:-}
+    _prw_declared=${11:-}
     pm_receipt_result_valid "$_prw_result" || return 2
     pm_receipt_error_valid "$_prw_error" || return 2
     pm_attempt_uuid_ok "$_prw_attempt" || return 2
     pm_receipt_sha_ok "$_prw_bundle" || return 2
     pm_receipt_sha_ok "$_prw_local" || return 2
+    case $_prw_declared in
+        '') ;;
+        sha256:*) pm_receipt_sha_ok "$_prw_declared" || return 2 ;;
+        *) _prw_declared= ;;
+    esac
+    if [ -n "$_prw_declared" ] && { [ "$_prw_result" != failed ] || [ "$_prw_error" != invalid-bundle ]; }; then
+        return 2
+    fi
     case $_prw_gen in ''|*[!0-9a-f]*) [ -z "$_prw_gen" ] || return 2 ;; esac
     [ -z "$_prw_gen" ] || [ "${#_prw_gen}" -eq 16 ] || return 2
     _prw_dir=$_prw_state/receipts
@@ -279,17 +310,31 @@ pm_receipt_write() {
     [ -z "$_prw_error" ] || _prw_error_json="\"$_prw_error\""
     _prw_stage_json=null
     [ -z "$_prw_stage" ] || _prw_stage_json="\"$_prw_stage\""
+    _prw_declared_json=null
+    [ -z "$_prw_declared" ] || _prw_declared_json="\"$_prw_declared\""
+    _prw_comparison=${PM_RECEIPT_COMPARISON:-null}
+    printf '%s\n' "$_prw_comparison" | "$_prw_jq" -e '
+        . == null or (type == "object" and
+        (keys == ["candidate","current","decision"]) and
+        (.candidate|type)=="number" and (.current|type)=="number" and
+        .candidate >= 0 and .candidate <= 100 and
+        .current >= 0 and .current <= 100 and
+        (.decision == (if .candidate > .current then "apply" else "keep" end)))
+    ' >/dev/null 2>&1 || return 2
     "$_prw_jq" -cn \
         --arg attempt "$_prw_attempt" --arg snapshot "$_prw_snapshot" \
         --arg device "$_prw_device" --arg result "$_prw_result" \
         --arg error "$_prw_error" --arg stage "$_prw_stage" \
         --argjson gen "$_prw_gen_json" --argjson bundle "$_prw_bundle_json" \
-        --argjson local "$_prw_local_json" --arg at "$_prw_now" '
+        --argjson local "$_prw_local_json" --argjson declared "$_prw_declared_json" \
+        --argjson comparison "$_prw_comparison" --arg at "$_prw_now" '
         {schema:1, attempt:$attempt, snapshot_id:$snapshot, device_id:$device,
          result:$result,
          error:(if $error=="" then null else $error end),
          gen:$gen, bundle_digest:$bundle, local_inputs_digest:$local,
          stage:(if $stage=="" then null else $stage end), at:$at}
+        + (if $comparison == null then {} else {comparison:$comparison} end)
+        + (if $declared == null then {} else {declared_bundle_digest:$declared} end)
     ' > "$_prw_tmp" 2>/dev/null || { rm -f -- "$_prw_tmp"; return 1; }
     if ! pm_receipt_validate "$_prw_tmp"; then
         pm_receipt_conflict_note "$_prw_state" "$_prw_attempt" receipt-invalid "$_prw_tmp" 2>/dev/null || :

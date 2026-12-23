@@ -34,18 +34,8 @@
 #   V11_XRAY_BIN        Xray executable ("xray run -config FILE")
 #   V11_BUSYBOX_BIN     BusyBox used for every helper applet
 #   V11_SYSTEM_BIN      /system/bin (curl lives here)
-#   V11_CURL_BIN        curl binary used for the 204 probe
+#   V11_CURL_BIN        curl binary used by the device sampler
 #   V11_JQ_BIN          jq binary (the engine also exports JQ_BIN)
-#   V11_HEALTH_URL      URL probed for its HTTP status (default gstatic 204)
-#   V11_HEALTH_TIMEOUT  seconds for one health probe (default 30)
-#   V11_HEALTH_EXTERNAL_EVERY
-#                       seconds between external 204 probes on the guard tick
-#                       (default 300; 0 = every tick). Failures back off 60,
-#                       120, 300 s; success or a generation change resets it.
-#   V11_HEALTH_SAMPLE   "1" makes platform_health honour that schedule. Only the
-#                       recurring guard tick sets it: a transaction always probes
-#                       fresh, because there the answer decides applied vs
-#                       applied-degraded.
 #   V11_GUARD_MANAGED_EVERY
 #                       run the non-gating drift diagnostic every N guard ticks
 #                       (default 10; 1 = every tick)
@@ -55,11 +45,11 @@
 #
 # Run-generation proof (platform_verify): the pid recorded by restart is alive
 # with the same starttime, its cmdline is exactly "<xray> run -config <gen>",
-# that config hashes to meta.json and is mode 0400 root-owned, and the health
-# port is a LISTEN socket in the pid's own network namespace whose inode is one
-# of the pid's descriptors (/proc/<pid>/net/tcp{,6} + /proc/<pid>/fd). A 204
-# alone never substitutes for that proof; the HTTP probe belongs to
-# platform_health so a fail-closed empty pool commits as applied-degraded.
+# that config hashes to meta.json and is mode 0400 root-owned, and the
+# generation's reserved listener port is a LISTEN socket in the pid's own
+# network namespace whose inode is one of the pid's descriptors
+# (/proc/<pid>/net/tcp{,6} + /proc/<pid>/fd). Network quality is measured for a
+# candidate before a switch and never invalidates process ownership.
 
 _v11_bb() { "$V11_BUSYBOX_BIN" "$@"; }
 _v11_jq() {
@@ -122,7 +112,9 @@ _v11_config_ok() {
     return 0
 }
 
-# Health port from the built config's reserved pm-health-socks inbound.
+# Reserved listener port from the built config's pm-health-socks inbound;
+# the run-generation proof checks that this port is a LISTEN socket owned by
+# the generation's process.
 _v11_health_port() {
     _vhp_cfg=$(_v11_gen_config "$1")
     [ -f "$_vhp_cfg" ] && [ ! -L "$_vhp_cfg" ] || return 1
@@ -162,22 +154,6 @@ _v11_listener_owned() {
         done
     done
     return 1
-}
-
-# HTTP status through the generation's socks health inbound, on stdout.
-_v11_probe_status() {
-    _vps_port=$1
-    _vps_curl=${V11_CURL_BIN:-${V11_SYSTEM_BIN:-}/curl}
-    [ -n "$_vps_curl" ] && [ -x "$_vps_curl" ] || return 1
-    _vps_url=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
-    "$_vps_curl" -sS -o /dev/null -w '%{http_code}' \
-        --max-time "${V11_HEALTH_TIMEOUT:-30}" \
-        --socks5-hostname "127.0.0.1:$_vps_port" "$_vps_url" 2>/dev/null
-}
-
-_v11_probe_204() { # PORT
-    _vp2_code=$(_v11_probe_status "$1") || return 1
-    [ "$_vp2_code" = 204 ]
 }
 
 # Record the pid/starttime/config of the process this hook started. Atomic
@@ -230,9 +206,6 @@ _v11_stop_pid() { # PID STARTTIME
 }
 
 _v11_stop_owned() {
-    # The external-probe record describes the process this call is about to
-    # replace or stop; the next tick must measure the new one.
-    _v11_health_cache_drop
     _vso_file=$(_v11_stat_file)
     [ -n "$_vso_file" ] && [ -f "$_vso_file" ] || return 0
     _vso_pid=$(_v11_stat_field pid 2>/dev/null) || _vso_pid=
@@ -647,9 +620,15 @@ _v11_measure_fanout() { # WORK SAMPLE DEVICE PORT SHARDS TMP MERGED
         else
             _v11mf_b=$(( _v11mf_a + _v11mf_step ))
         fi
+        # Same rule as platform_measure: the per-path window and the per-request
+        # ceilings come from the packaged sample.sh defaults, never from a PM_*
+        # the parent shell happened to carry in.
         JQ=$_v11mf_jq XRAY=${V11_XRAY_BIN:-xray} CURL=${V11_CURL_BIN:-curl} \
             SS=${V11_SS_BIN:-ss} \
             PM_SAMPLE_BUDGET=${V11_SAMPLE_BUDGET:-3600} \
+            PM_NODE_BUDGET= PM_LATENCY_TIMEOUT= PM_DOWNLOAD_TIMEOUT= \
+            PM_COUNTRY_TIMEOUT= PM_SITE_TIMEOUT= PROBE_CONNECT_TIMEOUT= \
+            PM_PATH_OVERHEAD= PM_BATCH_MARGIN= \
             SAMPLE_PORT_WINDOW_START=$_v11mf_a \
             SAMPLE_PORT_WINDOW_END=$_v11mf_b \
             "${ANDROID_SH:-sh}" "$_v11mf_sample" --inbox "$_v11mf_work" \
@@ -745,9 +724,18 @@ platform_measure() { # WORK OUT
         done
     fi
     [ "$_pmn_shards" -ge 1 ] || { _v11_bb rm -rf -- "$_pmn_tmp" 2>/dev/null || :; return 1; }
+    # The measurement terms are a property of this package, not of the shell
+    # that happened to start the sampler: an inherited PM_* left over from an
+    # older shell session (or an operator export) must not silently replace the
+    # packaged defaults -- 60 s per path and 5/10/5/5 s per request. Assigning
+    # them empty makes sample.sh fall back to its own defaults, which is the
+    # single place those numbers live; only the batch window stays a knob.
     if [ "$_pmn_shards" -eq 1 ]; then
         if ! JQ=$_pmn_jq XRAY=${V11_XRAY_BIN:-xray} CURL=${V11_CURL_BIN:-curl} \
                 PM_SAMPLE_BUDGET=${V11_SAMPLE_BUDGET:-3600} \
+                PM_NODE_BUDGET= PM_LATENCY_TIMEOUT= PM_DOWNLOAD_TIMEOUT= \
+                PM_COUNTRY_TIMEOUT= PM_SITE_TIMEOUT= PROBE_CONNECT_TIMEOUT= \
+                PM_PATH_OVERHEAD= PM_BATCH_MARGIN= \
                 "${ANDROID_SH:-sh}" "$_pmn_sample" --inbox "$_pmn_work" \
                 --out "$_pmn_tmp/out" --work "$_pmn_tmp/work" \
                 --device "$_pmn_device" --health-port "$_pmn_port" \
@@ -916,9 +904,9 @@ platform_restart() { # GEN_DIR
     return 1
 }
 
-# Run-generation proof only (see the file header). The HTTP 204 is left to
-# platform_health; a 204 here would turn a fail-closed empty pool into a
-# "verify failed" rollback instead of the documented degraded commit.
+# Run-generation proof only (see the file header). No outbound request is
+# made here: network quality is measured for a candidate before a switch and
+# never invalidates process ownership.
 platform_verify() { # GEN_DIR
     _pv_gen=$1
     _pv_cfg=$(_v11_gen_config "$_pv_gen")
@@ -942,202 +930,6 @@ platform_verify() { # GEN_DIR
     [ "$(_v11_stat_field starttime 2>/dev/null)" = "$_pv_st1" ] || return 1
     [ "$(_v11_starttime "$_pv_pid" 2>/dev/null)" = "$_pv_st1" ] || return 1
     return 0
-}
-
-# Full health probe: 0 healthy, 2 degraded (the process still owns the listener
-# but the 204 probe failed - fail-closed empty pools look like this and must
-# commit rather than roll back), other = failure.
-platform_health() { # GEN_DIR
-    _ph_gen=$1
-    _ph_port=$(_v11_health_port "$_ph_gen") || return 1
-    _ph_pid=$(_v11_stat_field pid 2>/dev/null) || return 1
-    _ph_st=$(_v11_stat_field starttime 2>/dev/null) || return 1
-    case $_ph_pid in ''|*[!0-9]*) return 1 ;; esac
-    [ -d "/proc/$_ph_pid" ] || return 1
-    [ "$(_v11_starttime "$_ph_pid" 2>/dev/null)" = "$_ph_st" ] || return 1
-    _v11_listener_owned "$_ph_pid" "$_ph_port" || return 1
-    # The local proof above ran on this tick; the external probe follows its own
-    # schedule (guard tick only - a transaction always probes fresh).
-    _v11_health_external "$_ph_gen" "$_ph_port"
-}
-
-# Read-only probe used by the guard/status path: no writes, no restart, no
-# state change. Returns 0 only on a 204 through the health inbound.
-platform_healthy() { # GEN_DIR
-    _gh_port=$(_v11_health_port "$1") || return 1
-    _v11_probe_204 "$_gh_port"
-}
-
-# ------------------------------------------------------ external probe schedule
-# The local half of platform_health (pid, starttime, argv, listener socket inode)
-# runs on every tick and is not sampled: it is the proof that this process is the
-# generation we started. The external 204 is the expensive half - a TCP+TLS
-# handshake through the device - and a nighttime guard tick every 30 s does not
-# need a fresh one to know the process is alive. So the recurring tick samples it:
-# HEALTH_EXTERNAL_EVERY seconds between probes (default 300), and after a failure
-# a 60 -> 120 -> 300 s backoff. A success, a new generation or a restart clears
-# the record and the next tick probes immediately.
-#
-# The record is state/health-external (fields gen, next, delay, last). It is only written
-# by a caller that marked itself as the recurring tick (V11_HEALTH_SAMPLE=1), so
-# the lock-free observers and the transaction paths keep probing fresh and keep
-# writing nothing.
-_v11_health_cache_file() {
-    [ -n "${V11_STATE_DIR:-}" ] && printf '%s\n' "$V11_STATE_DIR/health-external"
-}
-
-# Read the four fields in one pass with shell builtins only: this runs on every
-# guard tick, and four `sed` forks to read four lines would be a silly price.
-# A missing or unreadable record leaves the fields empty (the caller then probes).
-_v11_health_cache_read() {
-    _hcr_gen=
-    _hcr_next=
-    _hcr_delay=
-    _hcr_last=
-    _hcr_file=$(_v11_health_cache_file) || return 1
-    [ -f "$_hcr_file" ] && [ ! -L "$_hcr_file" ] || return 1
-    while IFS='=' read -r _hcr_key _hcr_val; do
-        case $_hcr_key in
-            gen) _hcr_gen=$_hcr_val ;;
-            next) _hcr_next=$_hcr_val ;;
-            delay) _hcr_delay=$_hcr_val ;;
-            last) _hcr_last=$_hcr_val ;;
-        esac
-    done < "$_hcr_file"
-    return 0
-}
-
-# Atomic replace, 0600: a half-written record would be read next tick, and a
-# parse failure there just means "probe now".
-_v11_health_cache_write() { # GEN NEXT DELAY LAST
-    _hcw_file=$(_v11_health_cache_file) || return 1
-    _hcw_dir=${_hcw_file%/*}
-    [ -n "$_hcw_dir" ] && [ -d "$_hcw_dir" ] && [ ! -L "$_hcw_dir" ] || return 1
-    _hcw_tmp=$(_v11_bb mktemp "$_hcw_dir/.health-external.XXXXXXXX" 2>/dev/null) || return 1
-    if ! printf 'gen=%s\nnext=%s\ndelay=%s\nlast=%s\n' \
-            "$1" "$2" "$3" "$4" > "$_hcw_tmp" 2>/dev/null ||
-        ! _v11_bb chmod 600 -- "$_hcw_tmp" ||
-        ! _v11_bb mv -fT -- "$_hcw_tmp" "$_hcw_file"; then
-        _v11_bb rm -f -- "$_hcw_tmp" 2>/dev/null || :
-        return 1
-    fi
-    return 0
-}
-
-# Drop the schedule: the process it describes is being replaced or stopped, so
-# the next tick must measure the new one instead of answering about the old one.
-_v11_health_cache_drop() {
-    [ -n "${V11_STATE_DIR:-}" ] || return 0
-    _hcd_file=$(_v11_health_cache_file) || return 0
-    _v11_bb rm -f -- "$_hcd_file" 2>/dev/null || :
-    return 0
-}
-
-# Full per-member health check through the shared core health engine.
-# Runs the generation's own config/rules; never touches the live data plane.
-_v11_health_full() { # GEN_DIR
-    _hf_gen=$1
-    _hf_cfg=$(_v11_gen_config "$_hf_gen")
-    _hf_rules=$_hf_gen/rules.json
-    [ -f "$_hf_cfg" ] && [ ! -L "$_hf_cfg" ] || return 1
-    [ -f "$_hf_rules" ] && [ ! -L "$_hf_rules" ] || return 1
-    _hf_core=${V11_PKG_ROOT:-}/core/check-pools.sh
-    [ -n "${V11_PKG_ROOT:-}" ] && [ -f "$_hf_core" ] && [ ! -L "$_hf_core" ] || return 1
-    _hf_port=$(_v11_health_port "$_hf_gen") || return 1
-    _hf_jq=$(_v11_jq)
-    _hf_curl=${V11_CURL_BIN:-curl}
-    _hf_xray=${V11_XRAY_BIN:-xray}
-    _hf_ss=${V11_SS_BIN:-ss}
-    _hf_asset=${V11_XRAY_BIN%/*}
-    _hf_timeout=${V11_HEALTH_TIMEOUT:-30}
-    _hf_workers=${HEALTH_PROBE_WORKERS:-2}
-    _hf_tmp=${TMPDIR:-${V11_STATE_DIR:-/data/local/tmp}}
-    _hf_rc=0
-    _hf_ws=${SAMPLE_PORT_WINDOW_START:-18000}
-    _hf_we=${SAMPLE_PORT_WINDOW_END:-30000}
-    _hf_diag=
-    _hf_out=
-    if [ "${V11_HEALTH_SAMPLE:-}" != 1 ] && [ -n "${V11_STATE_DIR:-}" ] &&
-        [ -d "$V11_STATE_DIR/diagnostics" ] && [ ! -L "$V11_STATE_DIR/diagnostics" ]; then
-        _hf_diag=$V11_STATE_DIR/diagnostics
-        _hf_out=$(_v11_bb mktemp "$_hf_diag/.health.XXXXXXXX" 2>/dev/null) || _hf_out=
-    fi
-    if [ -n "$_hf_out" ]; then
-        TMPDIR=$_hf_tmp HEALTH_TIMEOUT=$_hf_timeout HEALTH_PROBE_WORKERS=$_hf_workers \
-            XRAY_LOCATION_ASSET=$_hf_asset \
-            SAMPLE_PORT_WINDOW_START=$_hf_ws SAMPLE_PORT_WINDOW_END=$_hf_we \
-            JQ=$_hf_jq CURL=$_hf_curl XRAY=$_hf_xray SS=$_hf_ss \
-            "${ANDROID_SH:-sh}" "$_hf_core" "$_hf_cfg" "$_hf_rules" \
-            "socks5h://127.0.0.1:$_hf_port" > "$_hf_out" 2>/dev/null || _hf_rc=$?
-        if [ "$_hf_rc" -eq 0 ]; then
-            _v11_bb rm -f -- "$_hf_out" "$_hf_diag/health-last.log" 2>/dev/null || :
-        else
-            _v11_bb chmod 600 -- "$_hf_out" 2>/dev/null || :
-            if _v11_bb mv -fT -- "$_hf_out" "$_hf_diag/health-last.log" 2>/dev/null; then
-                _v11_bb chmod 600 -- "$_hf_diag/health-last.log" 2>/dev/null || :
-                _v11_bb cat -- "$_hf_diag/health-last.log" >&2 2>/dev/null || :
-            else
-                _v11_bb rm -f -- "$_hf_out" 2>/dev/null || :
-            fi
-        fi
-    else
-        TMPDIR=$_hf_tmp HEALTH_TIMEOUT=$_hf_timeout HEALTH_PROBE_WORKERS=$_hf_workers \
-            XRAY_LOCATION_ASSET=$_hf_asset \
-            SAMPLE_PORT_WINDOW_START=$_hf_ws SAMPLE_PORT_WINDOW_END=$_hf_we \
-            JQ=$_hf_jq CURL=$_hf_curl XRAY=$_hf_xray SS=$_hf_ss \
-            "${ANDROID_SH:-sh}" "$_hf_core" "$_hf_cfg" "$_hf_rules" \
-            "socks5h://127.0.0.1:$_hf_port" >/dev/null 2>&1 || _hf_rc=$?
-    fi
-    return "$_hf_rc"
-}
-_v11_health_full_ok() { # GEN_DIR
-    _hfo_rc=0
-    _v11_health_full "$1" || _hfo_rc=$?
-    case $_hfo_rc in 0|2) return 0 ;; *) return 1 ;; esac
-}
-
-# 0 healthy, 2 degraded: the same two answers the 204 probe gave before, only
-# not computed on every tick.
-_v11_health_external() { # GEN_DIR PORT
-    _hx_gen=$1
-    _hx_port=$2
-    _hx_every=${V11_HEALTH_EXTERNAL_EVERY:-300}
-    case $_hx_every in ''|*[!0-9]*) _hx_every=300 ;; esac
-    if [ "${V11_HEALTH_SAMPLE:-}" != 1 ]; then
-        _v11_health_full "$_hx_gen"
-        return $?
-    fi
-    _hx_now=$(_v11_bb date +%s 2>/dev/null) || _hx_now=
-    case $_hx_now in ''|*[!0-9]*) _hx_now=0 ;; esac
-    _v11_health_cache_read
-    _hx_c_gen=${_hcr_gen:-}
-    _hx_c_next=${_hcr_next:-}
-    _hx_c_delay=${_hcr_delay:-}
-    _hx_c_last=${_hcr_last:-}
-    case $_hx_c_next in ''|*[!0-9]*) _hx_c_next=0 ;; esac
-    case $_hx_c_delay in ''|*[!0-9]*) _hx_c_delay=0 ;; esac
-    # A record of another generation (or one without a verdict) says nothing
-    # about the process running now: measure it and start the ladder over.
-    if [ "$_hx_c_gen" != "$_hx_gen" ] || [ -z "$_hx_c_last" ]; then
-        _hx_c_next=0
-        _hx_c_delay=0
-    fi
-    if [ "$_hx_c_next" -gt "$_hx_now" ]; then
-        [ "$_hx_c_last" = ok ] && return 0
-        return 2
-    fi
-    if _v11_health_full_ok "$_hx_gen"; then
-        _v11_health_cache_write "$_hx_gen" "$((_hx_now + _hx_every))" 0 ok
-        return 0
-    fi
-    case $_hx_c_delay in
-        60) _hx_wait=120 ;;
-        120) _hx_wait=300 ;;
-        300) _hx_wait=300 ;;
-        *) _hx_wait=60 ;;
-    esac
-    _v11_health_cache_write "$_hx_gen" "$((_hx_now + _hx_wait))" "$_hx_wait" fail
-    return 2
 }
 
 # The guard tick's diagnostic schedule. The gating verdict (`--check-owned`)
@@ -1183,12 +975,11 @@ _v11_guard_sample() { # -> _V11_GUARD_SAMPLE=yes|no
 }
 
 # Locked guard-tick repair: called by core/apply-v11.sh --guard with the
-# transaction lock held, after the health probe. `status` changes no rule (it
-# only reads the tables and may refresh its private verdict cache); only a
-# non-ok verdict rebuilds, and a failed rebuild leaves an attention key instead
-# of failing the tick. Nothing here is reachable from a lock-free observer
-# (status.sh, platform_health/platform_healthy), so observation alone can never
-# write kernel rules.
+# transaction lock held, after the run-generation proof. `status` changes no
+# rule (it only reads the tables and may refresh its private verdict cache);
+# only a non-ok verdict rebuilds, and a failed rebuild leaves an attention key
+# instead of failing the tick. Nothing here is reachable from a lock-free
+# observer (status.sh), so observation alone can never write kernel rules.
 platform_guard() { # GEN_DIR
     # The active generation already owns its run proof; the plane is regenerated
     # from config/android.conf, not from GEN_DIR.

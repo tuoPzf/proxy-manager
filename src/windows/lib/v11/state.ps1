@@ -29,6 +29,9 @@
 # Set-ProtectedDirectory / New-ProtectedDirectory); every entry point loads
 # acl.ps1 before it.
 
+# 'applied-degraded' is retained only so a 1.1.x committed record remains
+# readable after upgrade; this version has no network-quality gate and never
+# produces it.
 $script:V11Results = @('applied', 'applied-degraded', 'skipped', 'failed', 'disabled')
 $script:V11Errors = @('conflict', 'invalid-bundle', 'version-regression', 'unknown',
     'pre-commit', 'rolled-back', 'rollback-unconfirmed', 'attempt-collision',
@@ -42,6 +45,16 @@ $script:V11DevicePattern = '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 
 function Get-V11Now {
     return [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+# ConvertFrom-Json on newer PowerShell can turn the stored ISO timestamp into a
+# DateTime object; format it back before the fixed-pattern check.
+function ConvertTo-V11AtText {
+    param($Value)
+    if ($Value -is [DateTime]) {
+        return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+    return [string]$Value
 }
 
 # Boot identity for the claim record. It is a diagnostic only - the lock is the
@@ -663,6 +676,56 @@ function Get-V11PendingRecord {
 function Get-V11ReceiptPath { param([string]$State, [string]$Attempt) return (Join-Path (Join-Path $State 'receipts') ($Attempt + '.json')) }
 function Test-V11ReceiptExists { param([string]$State, [string]$Attempt) return (Test-V11PlainFile (Get-V11ReceiptPath $State $Attempt)) }
 
+# A comparison is exactly {candidate,current,decision}: two bounded scores in
+# 0..100 and the decision those scores require. Anything else (extra keys, a
+# string number, NaN, a decision that disagrees with the numbers) is refused,
+# so neither a receipt nor a tampered work tree can inject node descriptors.
+function Test-V11ComparisonNumber {
+    param($Value)
+    if (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [double]) -or
+        ($Value -is [single]) -or ($Value -is [decimal])) {
+        $number = [double]$Value
+        return (-not ([double]::IsNaN($number) -or [double]::IsInfinity($number)))
+    }
+    return $false
+}
+
+function Test-V11Comparison {
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    if ($Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $names = @($Value.PSObject.Properties | ForEach-Object { [string]$_.Name } | Sort-Object)
+    if (($names -join ',') -cne 'candidate,current,decision') { return $false }
+    if (-not (Test-V11ComparisonNumber $Value.candidate)) { return $false }
+    if (-not (Test-V11ComparisonNumber $Value.current)) { return $false }
+    $candidate = [double]$Value.candidate
+    $current = [double]$Value.current
+    if ($candidate -lt 0 -or $candidate -gt 100) { return $false }
+    if ($current -lt 0 -or $current -gt 100) { return $false }
+    $expected = if ($candidate -gt $current) { 'apply' } else { 'keep' }
+    return ([string]$Value.decision -ceq $expected)
+}
+
+# The comparison of ATTEMPT lives beside its verified work tree, so a recovery
+# after a crash/reboot still writes the scores into the terminal receipt. A
+# missing file answers $null; a malformed one is never trusted as a score.
+function Get-V11ComparisonForAttempt {
+    param([string]$State, [string]$Attempt)
+    if (-not (Test-V11AttemptId $Attempt)) { return $null }
+    $work = Join-Path $State ('work-' + $Attempt)
+    if (-not (Test-V11PlainDirectory $work)) { return $null }
+    $path = Join-Path $work 'comparison.json'
+    if (-not (Test-V11PlainFile $path)) { return $null }
+    $doc = $null
+    try { $doc = Read-V11JsonFile $path } catch { return $null }
+    if (-not (Test-V11Comparison $doc)) { return $null }
+    return [ordered]@{
+        candidate = $doc.candidate
+        current   = $doc.current
+        decision  = [string]$doc.decision
+    }
+}
+
 function Test-V11Receipt {
     param([string]$Path)
     if (-not (Test-V11PlainFile $Path)) { return $false }
@@ -681,11 +744,25 @@ function Test-V11Receipt {
     if ($null -ne $errorValue -and ([string]$errorValue -notmatch '^[a-z][a-z0-9-]{0,63}$')) { return $false }
     if ($result -eq 'failed' -and $null -eq $errorValue) { return $false }
     if ($result -ne 'failed' -and $null -ne $errorValue) { return $false }
+    if ($null -ne $doc.comparison) {
+        if (-not (Test-V11Comparison $doc.comparison)) { return $false }
+        if ($result -ne 'failed') {
+            if ([string]$doc.comparison.decision -ceq 'apply') {
+                if (@('applied', 'applied-degraded') -notcontains $result) { return $false }
+            } elseif ($result -ne 'skipped') {
+                return $false
+            }
+        }
+    }
     if ($null -ne $doc.gen -and -not (Test-V11GenerationId ([string]$doc.gen))) { return $false }
     if ($null -ne $doc.bundle_digest -and -not (Test-V11DigestValue ([string]$doc.bundle_digest))) { return $false }
+    if ($null -ne $doc.declared_bundle_digest) {
+        if (-not (Test-V11DigestValue ([string]$doc.declared_bundle_digest))) { return $false }
+        if ($result -ne 'failed' -or ([string]$doc.error) -cne 'invalid-bundle') { return $false }
+    }
     if ($null -ne $doc.local_inputs_digest -and -not (Test-V11DigestValue ([string]$doc.local_inputs_digest))) { return $false }
     if ($null -ne $doc.stage -and ([string]$doc.stage -notmatch '^[a-z-]{1,32}$')) { return $false }
-    if ([string]$doc.at -notmatch $script:V11AtPattern) { return $false }
+    if ((ConvertTo-V11AtText $doc.at) -notmatch $script:V11AtPattern) { return $false }
     return $true
 }
 
@@ -701,17 +778,42 @@ function Write-V11ReceiptRecord {
         [string]$Generation,
         [string]$BundleDigest,
         [string]$LocalDigest,
-        [string]$Stage
+        [string]$Stage,
+        [string]$DeclaredBundleDigest
     )
     if ($script:V11Results -notcontains $Result) { return 2 }
     if ($ErrorToken -and ($script:V11Errors -notcontains $ErrorToken)) { return 2 }
     if (-not (Test-V11AttemptId $Attempt)) { return 2 }
     if ($BundleDigest -and -not (Test-V11DigestValue $BundleDigest)) { return 2 }
     if ($LocalDigest -and -not (Test-V11DigestValue $LocalDigest)) { return 2 }
+    if ($DeclaredBundleDigest -and -not (Test-V11DigestValue $DeclaredBundleDigest)) { return 2 }
+    if ($DeclaredBundleDigest -and ($Result -ne 'failed' -or $ErrorToken -ne 'invalid-bundle')) { return 2 }
     if ($Generation -and -not (Test-V11GenerationId $Generation)) { return 2 }
     $directory = Join-Path $Package.State 'receipts'
     if (-not (Test-V11PlainDirectory $directory)) { return 1 }
     $target = Join-Path $directory ($Attempt + '.json')
+    # The comparison is derived from the attempt's verified work tree, never
+    # from an in-memory field: a receipt written by recovery after a crash or
+    # reboot still carries the bounded scores. A malformed comparison refuses
+    # the receipt instead of dropping or echoing arbitrary content.
+    $comparison = $null
+    $work = Join-Path $Package.State ('work-' + $Attempt)
+    if ([IO.Directory]::Exists($work) -or [IO.File]::Exists($work)) {
+        if (-not (Test-V11PlainDirectory $work)) { return 2 }
+        $comparisonPath = Join-Path $work 'comparison.json'
+        if (Test-V11PlainFile $comparisonPath) {
+            $loaded = $null
+            try { $loaded = Read-V11JsonFile $comparisonPath } catch { return 2 }
+            if (-not (Test-V11Comparison $loaded)) { return 2 }
+            $comparison = [ordered]@{
+                candidate = $loaded.candidate
+                current   = $loaded.current
+                decision  = [string]$loaded.decision
+            }
+        } elseif ([IO.File]::Exists($comparisonPath) -or [IO.Directory]::Exists($comparisonPath)) {
+            return 2
+        }
+    }
     $record = [ordered]@{
         schema              = 1
         attempt             = $Attempt
@@ -725,6 +827,8 @@ function Write-V11ReceiptRecord {
         stage               = $(if ($Stage) { $Stage } else { $null })
         at                  = (Get-V11Now)
     }
+    if ($null -ne $comparison) { $record['comparison'] = $comparison }
+    if ($DeclaredBundleDigest) { $record['declared_bundle_digest'] = $DeclaredBundleDigest }
     $temporary = Join-Path $directory ('.receipt-' + [guid]::NewGuid().ToString('N') + '.tmp')
     $written = Write-V11BytesAtomic -Path $temporary -Bytes ((New-Object Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json -InputObject $record -Depth 6 -Compress) + "`n")) -Acl $Package.Acl
     if (-not $written) { return 1 }

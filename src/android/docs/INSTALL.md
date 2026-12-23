@@ -71,7 +71,7 @@ sh PREFIX/bin/status.sh
 - `state/generations/<gen>/config.json` 为 0400 root；
 - `state/xray.stat` 的 pid/starttime/config 与 `state/active` 一致；
 - `cat /proc/<pid>/cmdline` 恰好是 `<xray> run -config <gen>/config.json`；
-- 健康端口是本进程的 LISTEN socket（`/proc/<pid>/net/tcp{,6}` + fd）；
+- 保留监听端口是本进程的 LISTEN socket（`/proc/<pid>/net/tcp{,6}` + fd）；
 - `status.sh` 的 `xray=running`、`applied_result=applied|applied-degraded`。
 
 ## 4. 守护
@@ -81,10 +81,10 @@ service.d 钩子（`@SYSTEM_BIN@/sh @PREFIX@/platform/android/guard.sh --supervi
 有已提交 bundle（`bundle-*/bundle.json`）且场景干净（无 `pending.json`、`claim.json`、
 `freeze`）时，用 `bin/apply.sh --published` 跑一次正常事务（领取、测量、生成、切换、
 重启、提交回执）；锁被现有事务占用（75/76）就跳过本 tick，失败只写一条
-`state/attention`（`inbox-apply-failed`），不循环重试。随后同一 tick 再做一次健康观察，
+`state/attention`（`inbox-apply-failed`），不循环重试。随后同一 tick 再做一次运行代证明，
 观察之后，仍在同一把事务锁内调用 `platform_guard` 检查透明代理面：
 `firewall.sh status` 不是 `FW ok` 时执行 `firewall.sh ensure` 修复，修复失败只追加
-`state/attention`（`firewall-drift-unrepaired`），不影响本 tick 的健康结论。
+`state/attention`（`firewall-drift-unrepaired`），不影响本 tick 的证明结论。
 
 观察失败时，同一 tick 再调一次 `core/apply-v11.sh --guard-repair`（同样持事务锁）：
 先对 active 代跑 `platform_verify`，通过就结束；不通过才用 `platform_restart` 重启
@@ -151,7 +151,7 @@ assemble，是手机整夜发热的可优化项）。门禁判据没有变：`--
 `state/firewall-check-<family>-<table>.cache`（0600，原子替换，TTL 30 秒）。记录带判定
 逻辑版本（`FW_CHECK_VERSION`）和覆盖整条记录的 sha256 校验行；版本不符、记录被截断/
 多出字段/改动判定或校验、签名不符或过期都按未命中处理并立即重算，只有完整且版本一致
-的记录才会被复用。缓存写入失败只退化为每次重算，不影响判据。测试夹具里一个健康 tick 的
+的记录才会被复用。缓存写入失败只退化为每次重算，不影响判据。测试夹具里一个正常 tick 的
 `iptables` 调用从 status 的 43 次 + capture 的 17 次降到 3 + 3 次（再加 `_pdm_absent` 的
 3 次冷启动探测，共 9 次）。
 
@@ -171,28 +171,16 @@ assemble，是手机整夜发热的可优化项）。门禁判据没有变：`--
 `drift: not sampled this tick`（每 tick 都写会让日志按 tick 节奏增长），不写
 `state/attention`：这是正常的降频状态，不是需要人工处理的事件。
 
-健康探测同样分频。本机存活证明（pid、starttime、`/proc/<pid>/cmdline`、监听端口在
-该 pid 网络命名空间里的 socket inode）每个 tick 都跑，不降频；外站 204 探测由
-`HEALTH_EXTERNAL_EVERY` 控制（默认 300 秒，`0` = 每个 tick）。失败后按
-60 → 120 → 300 秒退避（300 秒封顶），成功、active 代变更或重启（`platform_restart`
-/ `platform_stop` 会删掉记录）立即重置并在下一个 tick 重探。记录在
-`state/health-external`（`gen`/`next`/`delay`/`last`），只有 guard tick
-（`V11_HEALTH_SAMPLE=1`，仅在 `--guard` 那一层导出）会用它：正常事务
-（apply/回滚/dedupe）仍然每次现探，因为那里的结论决定 `applied` 还是
-`applied-degraded`。`platform_healthy`（`status.sh` 一类的只读观察）保持现探、不写状态。
-
-健康探测本体由共享 `core/check-pools.sh` 执行：每个成员通过一次性隔离 Xray 的独立
-回环 SOCKS inbound 探测，不经过生产 balancer；relay 成员按 `dialerProxy` 把 hop
-一并纳入。阈值 `1→1、2→1、3→2、4→2`，单成员失败不影响其它成员，低于阈值返回 1
-并回滚；可证明的 fail-closed 空池返回 2 并提交 `applied-degraded`。并发 worker 受
-`HEALTH_PROBE_WORKERS`（默认 2，范围 1..8）限制，`HEALTH_TIMEOUT` 预算覆盖预处理、
-端口选择、Xray 启动与探测。事务探测失败/降级时，完整输出（含逐成员 `MEMBER` 与逐池
-`SITE` 行）保存在 `state/diagnostics/health-last.log`；guard 采样路径只读，不写该证据。
+运行代证明（pid、starttime、`/proc/<pid>/cmdline`、监听端口在该 pid 网络命名空间
+里的 socket inode）每个 tick 都跑，不做任何外站探测。网络质量只在 apply 事务内测量：
+候选路径与本代在用池成员在同一轮、同一私有目录中测量并去重，按同一组池等权汇总；只有
+候选严格高分才切换，平分保留在用版本并写 `skipped`/`score-not-higher` 回执（`error`
+为空，顶层带 `comparison`）。采样不完整无法比较按 `measure-failed` 终止，不切换。
+运行进程的归属证明不会因为网络质量被否决或回滚。
 
 ```sh
 # 降频键（都可省略，省略即用括号里的默认值）
 GUARD_MANAGED_EVERY=10   # 非门禁漂移诊断每 N 个 tick 一次（1 = 每 tick）
-HEALTH_EXTERNAL_EVERY=300  # 外站 204 探测间隔秒数（0 = 每 tick）
 ```
 
 事务由 `bin/apply.sh` 或控制端调用执行。

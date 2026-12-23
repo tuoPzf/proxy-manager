@@ -146,6 +146,26 @@ def new_run_id():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex
 
 
+def journal_device(data, snapshot_id, device_id):
+    """Return (valid, row) for one device in the journal.
+
+    The row carries only fixed fields and, when the receipt's comparison passes
+    the bounded three-key check, the scores/decision. A keep receipt is a
+    settled ``skipped`` outcome whose candidate was never applied; it never
+    appears as an applied snapshot.
+    """
+    valid = receipt_module.is_valid(data, snapshot_id, device_id)
+    row = {'device_id': device_id,
+           'publish_status': data.get('publish_status', 'unknown'),
+           'apply_status': data.get('apply_status', 'unknown'),
+           'attempt_snapshot_id': data.get('attempt_snapshot_id'),
+           'cleanup': 'unconfirmed' if data.get('cleanup') == 'unconfirmed' else None}
+    comparison = receipt_module.trusted_comparison(data)
+    if comparison is not None:
+        row['comparison'] = comparison
+    return valid, row
+
+
 class Controller:
     def __init__(self, config, opts):
         self.config = config
@@ -373,17 +393,12 @@ class Controller:
                 ident = device['id']
                 try:
                     data = receipt_module.load(receipt_dir / (ident + '.json'))
-                    publish = data.get('publish_status', 'unknown')
-                    apply_status = data.get('apply_status', 'unknown')
-                    cleanup = 'unconfirmed' if data.get('cleanup') == 'unconfirmed' else None
-                    if cleanup:
+                    valid, row = journal_device(data, sid, ident)
+                    if row['cleanup']:
                         cleanup_open = True
-                    if not receipt_module.is_valid(data, sid, ident):
+                    if not valid:
                         ok = False
-                    result['devices'].append({'device_id': ident, 'publish_status': publish,
-                                              'apply_status': apply_status,
-                                              'attempt_snapshot_id': data.get('attempt_snapshot_id'),
-                                              'cleanup': cleanup})
+                    result['devices'].append(row)
                 except (OSError, ValueError, TypeError):
                     ok = False
                     result['devices'].append({'device_id': ident, 'publish_status': 'unknown',

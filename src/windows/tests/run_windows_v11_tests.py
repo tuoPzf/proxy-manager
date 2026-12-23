@@ -2,7 +2,8 @@
 """Structural test driver for the Windows v1.1 device package.
 
 There is no PowerShell host on the build machine, so nothing here executes the
-package. What it does check, deterministically:
+PowerShell payload. The shipped jq programs are executed offline against
+synthetic fixtures; the rest is checked deterministically:
 
   * every required contract function, parameter and call site exists;
   * the byte-stream digest vectors are recomputed by an independent Python
@@ -68,6 +69,44 @@ def function_body(text, name):
             if depth == 0:
                 return text[start:index + 1]
     return ''
+
+
+# Test-only fault-injection fixture for upgrade.ps1. Production carries no
+# environment-controlled fault hooks; these anchors let the structural suite
+# stay explicit about the rollback boundaries it models.
+UPGRADE_FAULT_ANCHORS = {
+    'before-replace': (
+        "            try {\n                foreach ($relative in $plan) {\n",
+        "            & $fail 'injected failure before replacement (test hook)'\n"
+        "            try {\n                foreach ($relative in $plan) {\n",
+    ),
+    'tamper-target': (
+        "                    if ($before.ContainsKey($relative)) {\n",
+        "                    if ($before.ContainsKey($relative)) {\n"
+        "                        try { [IO.File]::AppendAllText($destination, \"`n# injected edit`n\") } catch { }\n",
+    ),
+    'after-replace': (
+        "                foreach ($relative in $plan) {\n"
+        "                    $destination = Join-Path $P.Root $relative.Replace('/', '\\')\n"
+        "                    if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { & $fail ('missing after replacement: ' + $relative) }\n",
+        "                & $fail 'injected failure after replacement (test hook)'\n"
+        "                foreach ($relative in $plan) {\n"
+        "                    $destination = Join-Path $P.Root $relative.Replace('/', '\\')\n"
+        "                    if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { & $fail ('missing after replacement: ' + $relative) }\n",
+    ),
+    'after-manifest': (
+        "                $after = @{}\n",
+        "                & $fail 'injected failure after manifest write (test hook)'\n"
+        "                $after = @{}\n",
+    ),
+}
+
+
+def inject_upgrade_fault(text, hook):
+    old, new = UPGRADE_FAULT_ANCHORS[hook]
+    if old not in text:
+        raise AssertionError('upgrade fault anchor missing: ' + hook)
+    return text.replace(old, new, 1)
 
 
 # ---------------------------------------------------------------- digest
@@ -136,6 +175,10 @@ def test_digest():
     check("str(len(content))" not in text, 'python-only expression absent')
     check('sha256sum' not in text and 'certutil' not in text.lower(),
           'digest never shells out to a hashing tool')
+    check("-Names @('a.json')" in text,
+          'the digest self-test names its empty-file vector explicitly')
+    check("'^[A-Za-z0-9][\\p{L}\\p{N}._-]{0,127}$'" in text,
+          'bundle member validation accepts the non-ASCII name contract vector')
     local = function_body(text, 'Get-V11LocalInputsDigest')
     for needle in ('$Raw32', '$BaseFile', '$ParamsFile', '$Engine'):
         check(needle in local, 'local inputs digest uses ' + needle)
@@ -203,7 +246,7 @@ def test_steps_and_order():
         steps = re.findall(r"'([a-z-]+)'", match.group(1))
         expected = ['lock', 'reconcile', 'claim', 'work', 'verify', 'dedupe',
                     'measure', 'generation', 'pending', 'activate', 'restart',
-                    'verify-run', 'health', 'commit', 'receipt', 'log', 'installed',
+                    'verify-run', 'commit', 'receipt', 'log', 'installed',
                     'cleanup']
         check(steps == expected, 'step list matches the v1.1 order')
     body = function_body(engine, 'Invoke-V11ApplyTransaction')
@@ -219,7 +262,6 @@ def test_steps_and_order():
         ('Set-V11ActiveGeneration', 0),
         ('Invoke-V11Hook -Name \'platform_restart\'', 0),
         ('Invoke-V11Hook -Name \'platform_verify\'', 0),
-        ('Invoke-V11Hook -Name \'platform_health\'', 0),
         ('Write-V11PendingCurrent -Stage \'verified\'', 0),
         ('Write-V11AppliedRecord', 0),
         ('Write-V11ReceiptAt', 1),
@@ -269,12 +311,33 @@ def test_state_and_receipts():
         check(bool(function_body(state, name)), 'state.ps1 defines ' + name)
     receipt = function_body(state, 'Write-V11ReceiptRecord')
     check('New-V11FileOnce' in receipt, 'receipts are create-once')
+    check('ConvertTo-V11AtText $doc.at' in function_body(state, 'Test-V11Receipt'),
+          'receipt timestamp accepts both string and ConvertFrom-Json DateTime')
+    check('$Value -is [DateTime]' in function_body(state, 'ConvertTo-V11AtText'),
+          'JSON date conversion normalises back to the UTC ISO pattern')
     check('[IO.File]::Move' in function_body(state, 'New-V11FileOnce'),
           'create-once uses File.Move (never overwrite)')
     check('[IO.File]::Replace' not in receipt, 'receipt writer never uses Replace')
     for needle in ('schema', 'attempt', 'snapshot_id', 'device_id', 'result',
                    'error', 'gen', 'bundle_digest', 'local_inputs_digest', 'stage', 'at'):
         check(needle in receipt, 'receipt carries field ' + needle)
+    receipt_record = function_body(state, 'Write-V11ReceiptRecord')
+    check("$record['declared_bundle_digest'] = $DeclaredBundleDigest" in receipt_record and
+          "if ($DeclaredBundleDigest -and ($Result -ne 'failed' -or $ErrorToken -ne 'invalid-bundle')) { return 2 }"
+          in receipt_record,
+          'declared_bundle_digest is written only on failed/invalid-bundle')
+    receipt_check = function_body(state, 'Test-V11Receipt')
+    check('$doc.declared_bundle_digest' in receipt_check and
+          "([string]$doc.error) -cne 'invalid-bundle'" in receipt_check,
+          'receipt validation accepts declared_bundle_digest only for invalid-bundle')
+    apply_text = read('lib/v11/apply.ps1')
+    for needle in ("Join-Path $script:V11ClaimDir 'bundle.json'",
+                   '([string]$declaredManifest.attempt_id -ceq $script:V11ClaimAttempt)',
+                   '([string]$declaredManifest.device_id -ceq $script:V11P.Device)',
+                   '([string]$declaredManifest.snapshot_id -ceq $script:V11ClaimSnapshot)',
+                   '(Test-V11DigestValue ([string]$declaredManifest.bundle_digest))',
+                   "-DeclaredBundleDigest $script:V11DeclaredBundleDigest"):
+        check(needle in apply_text, 'apply.ps1 declares bundle identity evidence: ' + needle)
     pending = function_body(state, 'Write-V11PendingRecord')
     for needle in ('stage', 'gen_old', 'gen_new', 'snapshot_id', 'version',
                    'bundle_digest', 'local_inputs_digest', 'service_snapshot',
@@ -315,7 +378,7 @@ def test_state_and_receipts():
 def test_hooks():
     hooks = read('platform/windows/v11-hooks.ps1')
     for name in ('platform_prepare_base', 'platform_materialize', 'platform_restart',
-                 'platform_verify', 'platform_health', 'platform_healthy', 'platform_stop'):
+                 'platform_verify', 'platform_stop'):
         check(bool(function_body(hooks, name)), 'hooks define ' + name)
     restart = function_body(hooks, 'platform_restart')
     for needle in ('Get-ServiceDefinitionXml', "ConvertTo-ProxyArgv @('run', '-config', $config)",
@@ -331,7 +394,7 @@ def test_hooks():
     verify = function_body(hooks, 'platform_verify')
     for needle in ('Get-V11RunProof', 'Get-V11FileSha256Hex', 'meta',
                    'Test-V11ProtectedFile', 'Test-V11OwnedListener',
-                   'Invoke-V11OwnedProbe', 'Test-V11ChildUnchanged'):
+                   'Test-V11ChildUnchanged'):
         check(needle in verify, 'verify uses ' + needle)
     for needle in ('Get-V11ServiceProcessId', 'Get-V11XrayChildren', 'Test-V11CommandLineHas'):
         check(needle in hooks, 'hooks define the proof helper ' + needle)
@@ -340,25 +403,10 @@ def test_hooks():
     proof = function_body(hooks, 'Get-V11RunProof')
     check('$children.Count -ne 1' in proof, 'more than one direct child fails the proof')
     check('ParentProcessId=' in children, 'children are queried by ParentProcessId')
-    probe = function_body(hooks, 'Invoke-V11OwnedProbe')
-    check('Test-V11OwnedEstablished' in probe, 'probe observes an Established connection')
-    established = function_body(hooks, 'Test-V11OwnedEstablished')
-    check('-State Established' in established and '-OwningProcess $ProcessId' in established,
-          'connection ownership uses Get-NetTCPConnection -State Established -OwningProcess')
     listener = function_body(hooks, 'Test-V11OwnedListener')
     check('-State Listen' in listener, 'listener ownership uses -State Listen')
-    health = function_body(hooks, 'platform_health')
-    check('HealthScript' in health and 'rules.json' in health,
-          'health runs the generation own rules plan')
-    check("$script:V11ApplyMode -ne 'guard'" in health,
-          'platform_health never writes diagnostics during a guard tick')
-    check('$script:V11ApplyMode = $Mode' in read('lib/v11/apply.ps1'),
-          'the engine records the apply mode for hooks')
-    health_ps1 = read('lib/health.ps1')
-    for needle in ('$clock = [Diagnostics.Stopwatch]::StartNew()',
-                   'Get-RemainingMs', 'Get-HealthPorts', 'HEALTH_PROBE_WORKERS',
-                   'New-ProtectedDirectory'):
-        check(needle in health_ps1, 'health.ps1 enforces bounded per-member probing: ' + needle)
+    check('function platform_health {' not in hooks and 'function platform_healthy {' not in hooks,
+          'network health hooks are absent')
     materialize = function_body(hooks, 'platform_materialize')
     check("'-test'" in materialize, 'materialize proves the candidate with xray -test')
     base = function_body(hooks, 'platform_prepare_base')
@@ -394,8 +442,9 @@ def test_device_measurement():
     check("Get-Command -Name 'Invoke-V11PlatformMeasure' -CommandType Function" in body,
           'the engine looks for the measurement function')
     check('$measureValid = $false' in body, 'a missing hook leaves the measurement invalid')
-    check('Invoke-V11PlatformMeasure -Work $work -Out $measurements' in body,
-          'the engine calls Invoke-V11PlatformMeasure with the work copy and the out file')
+    check('Invoke-V11Comparison -Work $work -Out $measurements' in body and
+          'Invoke-V11PlatformMeasure -Work $scratch -Out $rank' in engine,
+          'the engine measures the comparison work copy')
     check("'-e', 'type == \"array\"', $measurements" in body,
           'the engine requires the ranking to be a JSON array')
 
@@ -498,15 +547,39 @@ def test_device_measurement():
           'every node gets a port proved free in this run')
 
     node = function_body(hooks, 'Measure-V11MeasureNode')
-    for needle in ("-Limit 8", "-Limit 15", "-Limit 10",
-                   '$latencyOk -ge 2', '$downloadOk -eq $rounds',
-                   '$probe.Size -eq [string]$bytes', 'measure-row.jq'):
+    for needle in ('$clock = [Diagnostics.Stopwatch]::StartNew()',
+                   'Get-V11MeasureBudgetLimit -Cap $script:V11MeasureLatencyCapSeconds',
+                   'Get-V11MeasureBudgetLimit -Cap $script:V11MeasureDownloadCapSeconds',
+                   'Get-V11MeasureBudgetLimit -Cap $script:V11MeasureCountryCapSeconds',
+                   'Get-V11MeasureBudgetLimit -Cap $script:V11MeasureSiteCapSeconds',
+                   '$probe.Size -eq [string]$bytes', 'measure-row.jq',
+                   'if ($probe.Code -eq 0) {',
+                   'if ($codes -contains $code) { $successes++ }'):
         check(needle in node, 'node measurement uses ' + needle)
+    for old_limit in ("-Limit 8", "-Limit 15", "-Limit 10"):
+        check(old_limit not in node,
+              'node measurement has no fixed timeout independent of the path budget: ' + old_limit)
+    check(node.count('if ($limit -le 0) { break }') >= 3 and
+          'if ($traceLimit -gt 0) {' in node,
+          'each request kind stops drawing from an exhausted path budget')
+    check(node.count('if ($probe.Fatal) { return $null }') >= 3 and
+          'if ($trace.Fatal) { return $null }' in node,
+          'a lost probe process still aborts the row instead of scoring zero')
+    check('$downloadOk -gt 0' not in node and '$lat_ok' not in node,
+          'node measurement has no latency/download-success gate before country or site probes')
+    check('else { break }' not in node,
+          'site attempts are not cut short by a wrong code; every required attempt runs')
+    check(node.find('$traceLimit = Get-V11MeasureBudgetLimit') <
+          node.find('foreach ($site in @($Plan.sites))') <
+          node.find('measure-row.jq'),
+          'country and site probes run for every complete sample, before the row is built')
 
     request = function_body(hooks, 'Invoke-V11MeasureRequest')
-    for needle in ("'--max-filesize'", "'--proto', '=https'",
+    for needle in ("[double]$Limit", "'--max-filesize'", "'--proto', '=https'",
                    "'--connect-timeout', '4'", "'socks5h://127.0.0.1:'",
-                   "'-o', $Destination"):
+                   "'-o', $Destination", "$Limit -le 0",
+                   "[Globalization.CultureInfo]::InvariantCulture", "'{0:0.###}'",
+                   '($Limit + 5) * 1000'):
         check(needle in request, 'the probe request uses ' + needle)
     check('$result.Fatal = $true' in request,
           'a lost listener aborts the node instead of trusting a reply')
@@ -550,12 +623,178 @@ def test_device_measurement():
                    'site_attempts', 'site_successes'):
         check(field in row, 'the measurement row carries ' + field)
     rank = read('lib/jq/measure-rank.jq')
-    for weight in ('0.4 * (.rtt / $br)', '0.4 * ($bs / .speed)', '0.2 *'):
+    for weight in ('60 * .reliability', '25 / (1 + .rtt / 0.5)',
+                   '15 / (1 + 1048576 / .speed)'):
         check(weight in rank, 'the device ordering keeps the shared weight ' + weight)
     probe = read('lib/jq/measure-probe.jq')
     for needle in ('127.0.0.1', 'protocol: "socks"', 'auth: "password"', 'udp: false',
                    'loglevel: "none"'):
         check(needle in probe, 'the probe config carries ' + needle)
+
+
+# ------------------------------------------------------- measure shard fan-out
+def test_measure_budget_and_limits():
+    """Dynamic <=60 s per-path budget from real deduped paths and shard load."""
+    hooks = read('platform/windows/v11-hooks.ps1')
+    node = function_body(hooks, 'Measure-V11MeasureNode')
+    request = function_body(hooks, 'Invoke-V11MeasureRequest')
+    helper = function_body(hooks, 'Get-V11MeasureBudgetLimit')
+    planner = function_body(hooks, 'Get-V11MeasurePathBudget')
+    check(bool(helper), 'hooks define Get-V11MeasureBudgetLimit')
+    check(bool(planner), 'hooks define Get-V11MeasurePathBudget')
+    for name, value in (('V11MeasureMaxBudgetSeconds', '60'),
+                        ('V11MeasureWindowSeconds', '3600'),
+                        ('V11MeasureDeadlineCapSeconds', '4200'),
+                        ('V11MeasureMinBudgetSeconds', '2'),
+                        ('V11MeasureNodeOverheadSeconds', '10'),
+                        ('V11MeasureLatencyCapSeconds', '5'),
+                        ('V11MeasureDownloadCapSeconds', '10'),
+                        ('V11MeasureCountryCapSeconds', '5'),
+                        ('V11MeasureSiteCapSeconds', '5')):
+        check(('$script:%s = %s' % (name, value)) in hooks,
+              'the path budget constant %s is %s' % (name, value))
+    for needle in ('[int][Math]::Ceiling([double]$Paths / [double]$Shards)',
+                   '$script:V11MeasureWindowSeconds',
+                   '$script:V11MeasureShardGraceSeconds',
+                   '$load * [double]$script:V11MeasureNodeOverheadSeconds',
+                   '$budget -gt [double]$script:V11MeasureMaxBudgetSeconds',
+                   '$budget -lt [double]$script:V11MeasureMinBudgetSeconds',
+                   '$deadline -gt [double]$script:V11MeasureDeadlineCapSeconds',
+                   'return $null'):
+        check(needle in planner, 'the path budget planner uses ' + needle)
+    check('$remaining = $BudgetSeconds - $Clock.Elapsed.TotalSeconds' in helper and
+          'if ($remaining -le 0) { return 0.0 }' in helper and
+          'if ($remaining -lt $Cap) { return $remaining }' in helper,
+          'a request limit is capped by the remaining path budget')
+    check('[double]$BudgetSeconds = 60' in node and
+          node.count('-BudgetSeconds $BudgetSeconds') >= 4,
+          'a measured path uses the dynamic budget, never above 60 s')
+    check('if ($BudgetSeconds -le 0 -or $BudgetSeconds -gt [double]$script:V11MeasureMaxBudgetSeconds)' in node,
+          'a path outside the 0..60 s bound is refused')
+    check('if ($Limit -le 0) { return $result }' in request and
+          request.find('if ($Limit -le 0) { return $result }') <
+          request.find('$result.Fatal = $true'),
+          'an exhausted budget yields a failed attempt, never a lost probe')
+    check('if ($probe.Code -eq 0)' in node and
+          "$ok = if ($successes -eq $required) { 'true' } else { 'false' }" in node,
+          'a site stays unpassed unless it reached its required successes')
+    check('try { $null = [IO.File]::AppendAllText($LatFile' in node and
+          'try { $null = [IO.File]::AppendAllText($DownFile' in node,
+          'successful latency and throughput samples survive a later timeout')
+    check('$probe.Fatal' in node and
+          'if ($trace.Fatal) { return $null }' in node,
+          'a process/listener anomaly aborts instead of scoring zero')
+
+    run = function_body(hooks, 'Invoke-V11MeasureRun')
+    check('$pathsTotal = if ($ShardCount -gt 1) { $ShardNodes } else { $count }' in run and
+          '$budgetInfo = Get-V11MeasurePathBudget -Paths $pathsTotal -Shards $ShardCount' in run and
+          "v11-measure: budget-infeasible paths=' + $pathsTotal + ' shards=' + $ShardCount" in run,
+          'each run derives the budget from the deduped path total and its shard count')
+    check('-BudgetSeconds ([double]$budgetInfo.BudgetSeconds)' in run and
+          run.find('$budgetInfo = Get-V11MeasurePathBudget') <
+          run.find('Measure-V11MeasureNode -Package'),
+          'candidate and old paths receive the same computed budget per probe')
+    check(run.find("v11-measure: budget-infeasible") <
+          run.find('for ($slot = 0; $slot -lt $count; $slot++)') and
+          run.find("v11-measure: budget-infeasible") <
+          run.find('Start-V11MeasureProbe'),
+          'an infeasible path budget fails safely before any probe starts')
+
+    for needle in ('$script:V11MeasureShardDefault = 4',
+                   '$script:V11MeasureShardMax = 8',
+                   '$script:V11MeasureShardGraceSeconds = 180'):
+        check(needle in hooks, 'shard timing keeps ' + needle)
+    check('$script:V11MeasureShardSecondsPerNode' not in hooks,
+          'no fixed per-node shard timeout overrides the dynamic plan')
+    fanout = function_body(hooks, 'Invoke-V11MeasureFanout')
+    check('$budgetInfo = Get-V11MeasurePathBudget -Paths $nodes -Shards $ShardCount' in fanout and
+          "v11-measure: budget-infeasible paths=' + $nodes + ' shards=' + $ShardCount" in fanout,
+          'the fan-out checks the real path count against the actual shard count')
+    check(fanout.find("v11-measure: budget-infeasible") <
+          fanout.find('Start-V11MeasureShardChild') and
+          fanout.find("v11-measure: budget-infeasible") <
+          fanout.find('New-ProtectedDirectory -Path $shardRoot'),
+          'an infeasible fan-out fails safely before spawning any shard child')
+    check('$deadlineSeconds = [Math]::Min([double]$script:V11MeasureDeadlineCapSeconds,' in fanout and
+          '$waitMs = [int][Math]::Ceiling($deadlineSeconds * 1000)' in fanout and
+          '$waitClock = [Diagnostics.Stopwatch]::StartNew()' in fanout and
+          '$remainingMs = [int][Math]::Max(0, [int]$waitMs - [int]$waitClock.ElapsedMilliseconds)' in fanout and
+          '$process.WaitForExit($waitMs)' not in fanout,
+          'the shard deadline is shared, capped and never multiplied by the shard count')
+
+    # Independent model of Get-V11MeasurePathBudget.
+    def plan(paths, shards, window=3600, grace=180, overhead=10, maximum=60,
+             minimum=2, cap=4200):
+        load = (paths + shards - 1) // shards
+        available = window - grace - load * overhead
+        if available <= 0:
+            return None
+        budget = min(available // load, maximum)
+        if budget < minimum:
+            return None
+        deadline = grace + load * (budget + overhead)
+        if deadline > cap:
+            return None
+        return load, budget, deadline
+
+    check(plan(784, 4) == (196, 7, 3512),
+          '256 candidates x 3 relay paths + 16 old: 196/shard, 7 s budget, 3512 s deadline')
+    check(plan(768, 4) == (192, 7, 3444),
+          '256 candidates x 3 relay paths alone shrink to a 7 s budget')
+    check(plan(256, 4) == (64, 43, 3572),
+          '256 paths over four shards: 64 per shard, 43 s each, 3572 s deadline')
+    check(plan(192, 4) == (48, 60, 3540),
+          'the 60 s cap is what a 192-path four-shard plan pays')
+    check(plan(16, 4) == (4, 60, 460),
+          'a tiny plan reaches the 60 s cap and a 460 s fan-out deadline')
+    check(plan(256, 8) == (32, 60, 2420),
+          'eight shards put 256 paths back under the cap: 32 per shard, 60 s')
+    check(plan(256, 1) == (256, 3, 3508),
+          'single-shard 256 paths shrink to 3 s and still fit 3600 s')
+    check(plan(1300, 4) is None,
+          'an extreme 1300-path 4-shard plan refuses instead of overrunning')
+    check(all(result is None or result[2] <= 4200
+              for result in (plan(p, k) for p in range(1, 1400, 17) for k in (1, 2, 4, 8))),
+          'no feasible plan exceeds the controller 4200 s cap')
+
+    schema = json.loads(read('lib/jq/schema/snapshot.schema.json'))
+    check(schema['properties']['nodes']['maxItems'] == 256,
+          'the snapshot schema accepts at most 256 nodes')
+    jq = shutil.which('jq') or '/usr/bin/jq'
+    jq_root = ROOT / 'lib' / 'jq'
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+
+    def snapshot(count):
+        nodes = []
+        for i in range(count):
+            outbound = {'tag': 'n%d' % i, 'protocol': 'socks',
+                        'settings': {'servers': [{'address': '192.0.2.%d' % ((i % 254) + 1),
+                                                  'port': 1234}]}}
+            nodes.append({'tag': 'n%d' % i, 'source_id': 'synthetic',
+                          'digest': hashlib.sha256(canonical(outbound).encode()).hexdigest(),
+                          'retained': False, 'outbound': outbound})
+        content = {'schema_version': 1, 'nodes': [
+            {'tag': n['tag'], 'source_id': n['source_id'], 'digest': n['digest'],
+             'retained': n['retained']} for n in nodes]}
+        h = hashlib.sha256(canonical(content).encode()).hexdigest()[:12]
+        return {'schema_version': 1, 'snapshot_id': 'v1-' + h, 'version': 1,
+                'content_hash': h, 'generated_at': '2026-01-01T00:00:00Z', 'nodes': nodes}
+
+    def validate(doc):
+        return subprocess.run([jq, '-nc', '-L', str(jq_root), '-L', str(jq_root / 'schema'),
+                               '--arg', 'kind', 'snapshot', '-f', str(jq_root / 'validate-input.jq')],
+                              input=json.dumps(doc), text=True, capture_output=True, timeout=120)
+
+    accepted = validate(snapshot(256))
+    check(accepted.returncode == 0 and '"ok":true' in accepted.stdout.replace(' ', ''),
+          'the shipped validator accepts a 256-node snapshot')
+    over = snapshot(256)
+    over['nodes'].append(dict(over['nodes'][0], tag='n256'))
+    rejected = validate(over)
+    check(rejected.returncode != 0 and 'max-items' in rejected.stdout,
+          'the shipped validator rejects a 257th node with max-items')
 
 
 # ------------------------------------------------------- measure shard fan-out
@@ -745,8 +984,8 @@ def test_measure_shards():
     check('sort_by' not in fill, 'the fill never reorders the class copy')
 
     # --- the engine contract is unchanged ------------------------------
-    check('Invoke-V11PlatformMeasure -Work $work -Out $measurements' in engine,
-          'the engine still calls the hook with WORK and OUT only')
+    check('Invoke-V11PlatformMeasure -Work $scratch -Out $rank' in engine,
+          'the comparison invokes the measurement hook on its work copy')
     check("-ErrorCode 'measure-failed' -Generation '' -Stage 'measure'" in engine,
           'a failed fan-out keeps the existing measure-failed semantics')
 
@@ -790,8 +1029,22 @@ def test_config_schema():
           'example supplies every schema key except the derived install_root')
     for removed in ('inbox.ready_marker', 'inbox.attempted_marker', 'inbox.files',
                     'inbox.lock_file', 'inbox.work_lock_file', 'sample',
-                    'apply.sample_timeout_base_ms', 'supervisor.reload_timeout_seconds'):
+                    'apply.sample_timeout_base_ms', 'supervisor.reload_timeout_seconds',
+                    'supervisor.health_timeout_seconds', 'apply.health_timeout_seconds',
+                    'apply.health_timeout_ms', 'health.probe_timeout_seconds',
+                    'health.probe_max_seconds', 'health.retry_delay_seconds', 'health.latency_codes'):
         check(removed not in schema_keys, 'schema no longer declares ' + removed)
+    retired = re.search(r'\$retiredKeys = @\((.*?)\)', paths, re.S)
+    expected_retired = {'supervisor.health_timeout_seconds', 'apply.health_timeout_seconds',
+                       'apply.health_timeout_ms', 'health.probe_timeout_seconds',
+                       'health.probe_max_seconds', 'health.retry_delay_seconds', 'health.latency_codes'}
+    check(bool(retired) and set(re.findall(r"'([^']+)'", retired.group(1))) == expected_retired,
+          'upgrade ignores exactly the seven retired leaves')
+    check('$retiredKeys -ccontains $key' in paths and
+          "if (-not $index.ContainsKey($key)) { throw ('package-config: unknown key ' + $key) }" in paths,
+          'retired key matching is exact and other unknown keys are rejected')
+    check('supervisor.health_interval_seconds' in schema_keys,
+          'guard interval remains configured')
     check('services.start_timeout_seconds' in schema_keys,
           'schema declares the restart timeout')
     check(schema['properties']['inbox']['additionalProperties'] is False,
@@ -1259,7 +1512,7 @@ def test_uninstall_root_gate_and_single_resolution():
 
 
 def test_status_reads_install_root():
-    """status.ps1 reports the installation, not the unpacked archive.
+    r"""status.ps1 reports the installation, not the unpacked archive.
 
     The document told the operator to run `.\status.ps1` right after the
     unpack/install steps; the archive copy has no config\package.config.json, so
@@ -1592,6 +1845,75 @@ def test_manifests():
           'lib/jq manifest covers exactly the shipped assets')
 
 
+def test_comparison_shard_build():
+    """Run prepare, simulated shard fill/merge, decide and build with old-only paths."""
+    jq = shutil.which('jq') or '/usr/bin/jq'
+    jq_dir = ROOT / 'lib' / 'jq'
+
+    def run(program, value, args, phase=None):
+        command = [jq, '-e']
+        if phase is not None:
+            command += ['--arg', 'phase', phase]
+        for key, val in args.items():
+            command += ['--argjson', key, json.dumps(val)]
+        result = subprocess.run(command + ['-f', str(jq_dir / program)],
+                                input=json.dumps(value), text=True, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(program + ': ' + result.stderr)
+        return json.loads(result.stdout)
+
+    def node(tag, address):
+        return {'tag': tag, 'source_id': 'synthetic', 'outbound': {
+            'tag': tag, 'protocol': 'socks',
+            'settings': {'servers': [{'address': address, 'port': 1234}]}}}
+
+    snapshot = {'nodes': [node('new-a', 'new-a.invalid'), node('new-b', 'new-b.invalid')]}
+    old = node('pm-auto-0', 'removed.invalid')['outbound']
+    active = {'outbounds': [old], 'routing': {'rules': [], 'balancers': [
+        {'tag': 'auto', 'selector': ['pm-auto-0']}]}}
+    rules = {'default_pool': {'name': 'auto', 'take': 2}, 'pools': []}
+    device = {'health_port': 19080, 'inbounds': [], 'dns': {},
+              'pool_relays': {'auto': {'enabled': True, 'relay': {
+                  'host': 'relay.invalid', 'port': 443, 'protocol': 'shadowsocks',
+                  'method': 'synthetic', 'password': 'synthetic', 'network': 'tcp'}}}}
+    try:
+        plan = run('compare.jq', None, {'snapshot': [snapshot], 'active': [active],
+                   'rules': [rules], 'device': [device]}, phase='prepare')
+        tags = [n['tag'] for n in plan['snapshot']['nodes']]
+        check(len(tags) == 3 and len(set(tags)) == 3,
+              'comparison prepares unique joint tags including removed old member')
+        relay_index = next(i for i, n in enumerate(plan['snapshot']['nodes']) if 'landing' in n)
+        probe = run('measure-probe.jq', plan['snapshot'], {'i': relay_index, 'port': 19081,
+                    'secret': 'synthetic', 'dns': [{}]})
+        check(len(probe['outbounds']) == 2 and
+              probe['outbounds'][0]['streamSettings']['sockopt']['dialerProxy'] == probe['outbounds'][1]['tag'],
+              'prepare relay landing is usable by the probe')
+        shards = []
+        for shard in range(2):
+            local_tags = tags[shard::2]
+            rows = [{'key': str(i), 'value': {'measured': True, 'eligible': True,
+                     'reliability': 1, 'rtt': 0.5 if tags[i] not in plan['pools'][0]['old'] else 4,
+                     'speed': 1048576, 'country': 'US', 'sites': {}}}
+                    for i in range(shard, len(tags), 2)]
+            shards += run('measure-fill.jq', None, {'tags': [local_tags], 'rows': rows,
+                          'defaults': [{}], 'shard_i': shard, 'shard_k': 2})
+        merged = sorted(shards, key=lambda item: tags.index(item['tag']))
+        ranked = run('measure-rank.jq', merged, {})
+        check({r['tag'] for r in ranked} == set(tags),
+              'joint shard rows preserve all prepare tags, including old-only path')
+        decision = run('compare.jq', None, {'plan': [plan], 'measurements': [ranked]}, phase='decide')
+        check(decision['comparison']['decision'] == 'apply', 'better candidate wins comparison')
+        check({r['tag'] for r in decision['measurements']} == {'new-a', 'new-b'},
+              'decision restores candidate tags before original snapshot build')
+        built = run('build.jq', {'outbounds': []}, {'snapshot': [snapshot],
+                    'measurements': [decision['measurements']], 'rules': [rules],
+                    'devices': [{'devices': [device]}]})
+        check(len(built['routing']['balancers'][0]['selector']) == 2,
+              'build accepts selected candidate rows from joint ranking')
+    except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+        check(False, 'prepare/shard/decide/build integration: ' + str(exc))
+
+
 def test_build_conventional_outbounds():
     """The shipped build.jq restores a referenced-but-missing direct/block.
 
@@ -1671,76 +1993,691 @@ def test_build_conventional_outbounds():
 
 
 
-def test_health_plan():
-    """health-plan.jq: per-member plan, thresholds, and relay closure config."""
+def test_comparison_engine_contract():
+    """The Windows comparison mirrors the shared engine: raw published input,
+    strict decision shape, persisted bounded scores and a keep that never
+    generates or switches.
+
+    Static only (no PowerShell host): every step is asserted on the engine and
+    state functions that carry it.
+    """
+    engine = read('lib/v11/apply.ps1')
+    state = read('lib/v11/state.ps1')
+    compare = function_body(engine, 'Invoke-V11Comparison')
+    check(bool(compare), 'engine defines Invoke-V11Comparison')
+    for needle in (
+            "New-ProtectedDirectory -Path $scratch -Acl $script:V11P.Acl",
+            "@('snapshot.json', 'published.json')",
+            "$published = Join-Path $scratch 'published.json'",
+            "'--arg', 'kind', 'snapshot', '-f', $validator, $published",
+            "'--slurpfile', 'snapshot', $published",
+            "$active = Join-Path $scratch 'active.json'",
+            "(Get-V11AppliedState $script:V11P.State) -ne 'ok'",
+            "Test-V11GenerationMetaOk",
+            "Get-V11AppliedRecord",
+            "Write-V11ScoreFile $snapshot @('-ec', '.snapshot', $plan)",
+            "'.snapshot | select(type == \"object\")'",
+            "'. == $plan[0].snapshot'",
+            "Invoke-V11PlatformMeasure -Work $scratch -Out $rank",
+            "'--arg', 'phase', 'decide'",
+            '(.measurements|type)=="array"',
+            '((.comparison|keys)==["candidate","current","decision"])',
+            '.comparison.candidate >= 0 and .comparison.candidate <= 100',
+            '.comparison.current >= 0 and .comparison.current <= 100',
+            'then "apply" else "keep" end',
+            "$comparisonPath = Join-Path $Work 'comparison.json'",
+            "Write-V11ScoreFile $comparisonPath @('-c', '.comparison', $decision)",
+            "Test-V11Comparison $stored",
+            "Write-V11ScoreFile $Out @('-c', '.measurements', $decision)"):
+        check(needle in compare, 'comparison uses ' + needle)
+    check("'-e', (" in compare and
+          "'then \"apply\" else \"keep\" end)'), $decision)" in compare,
+          'the bounded decision filter is passed as one parenthesised jq argument')
+    check("$script:V11P['Comparison']" not in compare and
+          'ScoreAttempt' not in engine and 'ScoreAttempt' not in state,
+          'comparison scores are never kept only in memory')
+    order = ["$published = Join-Path $scratch 'published.json'",
+             "'--arg', 'kind', 'snapshot'",
+             "'--arg', 'phase', 'prepare'",
+             "'. == $plan[0].snapshot'",
+             "Invoke-V11PlatformMeasure -Work $scratch -Out $rank",
+             "'--arg', 'phase', 'decide'",
+             "$comparisonPath = Join-Path $Work 'comparison.json'",
+             "Write-V11ScoreFile $Out @('-c', '.measurements', $decision)"]
+    positions = [compare.find(item) for item in order]
+    check(all(p >= 0 for p in positions) and positions == sorted(positions),
+          'published input is validated before plan, measurement, decision and persistence')
+    check(compare.find('$publishedCheck') < compare.find("'--arg', 'phase', 'prepare'"),
+          'the published snapshot validation precedes plan generation')
+
+    body = function_body(engine, 'Invoke-V11ApplyTransaction')
+    check("$comparison = Get-V11ComparisonForAttempt -State $script:V11P.State -Attempt $script:V11ClaimAttempt" in body,
+          'the transaction reads the persisted comparison for its attempt')
+    check("(Get-V11ActiveGeneration $script:V11P.State) -ceq $baseline" in body,
+          'a comparison is invalid if the active pointer moved under it')
+    check("([string]$comparison.decision -eq 'keep' -and (Test-V11GenerationId $baseline))" in body,
+          'keep requires a real active generation baseline')
+    keep_at = body.find("if ([string]$comparison.decision -eq 'keep')")
+    apply_at = body.find('$script:V11GenerationOld = $baseline')
+    check(0 <= keep_at < apply_at, 'the keep branch sits between measure and generation')
+    keep = body[keep_at:apply_at] if 0 <= keep_at < apply_at else ''
+    check("-Result 'skipped' -ErrorCode '' -Generation $baseline -Stage 'score-not-higher'" in keep,
+          'keep writes a skipped score-not-higher receipt with the active generation')
+    check("Add-V11ClaimIdentity -Package $script:V11P -Attempt $script:V11ClaimAttempt" in keep and
+          '-Generation $baseline -BundleDigest $script:V11BundleDigest -LocalDigest $script:V11LocalDigest' in keep,
+          'keep rebinds the claim identity to the active generation before its receipt')
+    check(0 <= keep.find('Add-V11ClaimIdentity') < keep.find('Write-V11ReceiptAt'),
+          'the claim is rebound before the skipped receipt so a crash still proves all six fields')
+    check("'apply-v11: skipped:score-not-higher'" in keep,
+          'keep reports the contracted skipped token')
+    for forbidden in ('New-V11GenerationForAttempt', 'Write-V11PendingCurrent',
+                      'Set-V11ActiveGeneration', 'platform_restart', 'platform_verify',
+                      'Write-V11AppliedRecord'):
+        check(forbidden not in keep, 'keep never reaches ' + forbidden)
+
+    number = function_body(state, 'Test-V11ComparisonNumber')
+    check(bool(number) and '[double]::IsNaN' in number and '[double]::IsInfinity' in number,
+          'comparison numbers reject NaN and infinity')
+    comparison = function_body(state, 'Test-V11Comparison')
+    for needle in ("'candidate,current,decision'", 'Test-V11ComparisonNumber',
+                   '$candidate -lt 0 -or $candidate -gt 100',
+                   '$current -lt 0 -or $current -gt 100',
+                   "$expected = if ($candidate -gt $current) { 'apply' } else { 'keep' }",
+                   '[string]$Value.decision -ceq $expected'):
+        check(needle in comparison, 'comparison validation enforces ' + needle)
+    load = function_body(state, 'Get-V11ComparisonForAttempt')
+    for needle in ("('work-' + $Attempt)", "'comparison.json'", 'Test-V11Comparison $doc',
+                   'candidate = $doc.candidate', 'current   = $doc.current',
+                   'decision  = [string]$doc.decision'):
+        check(needle in load, 'persisted comparison read uses ' + needle)
+    receipt = function_body(state, 'Write-V11ReceiptRecord')
+    check("Join-Path $Package.State ('work-' + $Attempt)" in receipt,
+          'the receipt writer reads the attempt work tree, not process memory')
+    check('Test-V11Comparison $loaded' in receipt and "$record['comparison'] = $comparison" in receipt,
+          'the receipt carries only the validated comparison')
+    check(receipt.find("$record['comparison'] = $comparison") <
+          receipt.find('New-V11FileOnce -Source $temporary -Target $target'),
+          'the comparison is part of the create-once receipt input')
+    test_receipt = function_body(state, 'Test-V11Receipt')
+    for needle in ('Test-V11Comparison $doc.comparison',
+                   "if ([string]$doc.comparison.decision -ceq 'apply') {",
+                   "@('applied', 'applied-degraded') -notcontains $result",
+                   "elseif ($result -ne 'skipped') {"):
+        check(needle in test_receipt, 'receipt validation ties comparison to result: ' + needle)
+    resolve = function_body(engine, 'Resolve-V11Running')
+    check('Write-V11ReceiptAt' in resolve and
+          'Complete-V11FromReceipt' in function_body(engine, 'Handle-V11Pending'),
+          'recovery paths write/complete receipts through the same comparison-aware writer')
+
+
+def test_comparison_and_receipt_jq():
+    """Execute compare.jq on synthetic policies: old generation re-test,
+    strict-higher apply, tie keep, first-install zero-score failure, unmeasured
+    rows, selected pool maps and receipt shape constraints."""
     jq = shutil.which('jq') or '/usr/bin/jq'
-    program = ROOT / 'lib' / 'jq' / 'health-plan.jq'
-    root = Path(tempfile.mkdtemp(dir='/tmp/opencode', prefix='win-health-plan-'))
+    jq_dir = ROOT / 'lib' / 'jq'
+
+    def run(program, value, args, phase=None, expect_error=False):
+        command = [jq, '-e']
+        if phase is not None:
+            command += ['--arg', 'phase', phase]
+        for key, val in args.items():
+            command += ['--argjson', key, json.dumps(val)]
+        result = subprocess.run(command + ['-f', str(jq_dir / program)],
+                                input=json.dumps(value), text=True, capture_output=True)
+        if expect_error:
+            return result
+        if result.returncode:
+            raise RuntimeError(program + ': ' + result.stderr)
+        return json.loads(result.stdout)
+
+    def node(tag, address):
+        return {'tag': tag, 'source_id': 'synthetic', 'outbound': {
+            'tag': tag, 'protocol': 'socks',
+            'settings': {'servers': [{'address': address, 'port': 1234}]}}}
+
+    def outbound(tag, address):
+        return node(tag, address)['outbound']
+
+    snapshot = {'nodes': [node('new-a', 'new-a.invalid'), node('new-b', 'new-b.invalid')]}
+    old_auto = outbound('pm-auto-0', 'old-auto.invalid')
+    old_fast = outbound('pm-fast-0', 'old-fast.invalid')
+    active = {'outbounds': [old_auto, old_fast],
+              'routing': {'rules': [{'ruleTag': 'pm:default', 'balancerTag': 'auto'}],
+                          'balancers': [{'tag': 'auto', 'selector': ['pm-auto-0']},
+                                        {'tag': 'fast', 'selector': ['pm-fast-0']}]}}
+    rules = {'default_pool': {'name': 'auto', 'take': 2},
+             'pools': [{'name': 'fast', 'take': 1, 'filter': 'none',
+                        'domains': ['example.com']}]}
+    device = {'health_port': 19080, 'inbounds': [], 'dns': {}, 'pool_relays': {}}
+
+    def quality(rtt, speed, reliability):
+        return 60 * reliability + 25 / (1 + rtt / 0.5) + 15 / (1 + 1048576 / speed)
+
+    plan_args = {'snapshot': [snapshot], 'active': [active],
+                 'rules': [rules], 'device': [device]}
     try:
-        cfg = {
-            'inbounds': [{'tag': 'pm-health-socks', 'listen': '127.0.0.1',
-                          'port': 10810, 'protocol': 'socks',
-                          'settings': {'auth': 'noauth', 'udp': False}}],
-            'outbounds': [
-                {'tag': 'pm-auto-0', 'protocol': 'shadowsocks',
-                 'settings': {'servers': [{'address': '192.0.2.3', 'port': 443,
-                                           'method': 'aes-128-gcm', 'password': 'x'}]},
-                 'streamSettings': {'network': 'tcp',
-                                    'sockopt': {'dialerProxy': 'pm--hop-auto-0'}}},
-                {'tag': 'pm--hop-auto-0', 'protocol': 'trojan',
-                 'settings': {'servers': [{'address': '192.0.2.2', 'port': 443,
-                                           'password': 'x'}]},
-                 'streamSettings': {'network': 'tcp'}}],
-            'routing': {
-                'rules': [{'type': 'field', 'inboundTag': ['pm-health-socks'],
-                           'balancerTag': 'auto', 'ruleTag': 'pm:health'},
-                          {'type': 'field', 'network': 'tcp,udp',
-                           'balancerTag': 'auto', 'ruleTag': 'pm:default'}],
-                'balancers': [{'tag': 'auto', 'selector': ['pm-auto-0'],
-                               'fallbackTag': 'pm-auto-0',
-                               'strategy': {'type': 'leastPing'}}]}}
-        rules = {
-            'schema_version': 1,
-            'probe': {'latency_url': 'https://x/', 'download_url': 'https://x/',
-                      'download_bytes': 1, 'download_rounds': 1,
-                      'country_url': 'https://x/', 'protected_rounds': 1},
-            'pools': [], 'default_pool': {'name': 'auto', 'take': 4}}
-        spec = [{'tag': 'pm-auto-0', 'port': 18001, 'inbound': 'pm-health-probe-1'}]
-        cfg_p = root / 'config.json'
-        rules_p = root / 'rules.json'
-        spec_p = root / 'spec.json'
-        cfg_p.write_text(json.dumps(cfg, separators=(',', ':')) + '\n')
-        rules_p.write_text(json.dumps(rules, separators=(',', ':')) + '\n')
-        spec_p.write_text(json.dumps(spec, separators=(',', ':')) + '\n')
-        plan = subprocess.run([jq, '-ce', '--arg', 'committed', 'no',
-                               '--arg', 'secret', '',
-                               '--slurpfile', 'spec', str(rules_p),
-                               '--slurpfile', 'r', str(rules_p),
-                               '-f', str(program), str(cfg_p)],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        check(plan.returncode == 0, 'health-plan plan mode: ' + plan.stderr[-200:])
-        if plan.returncode == 0:
-            data = json.loads(plan.stdout)
-            check(data['auto']['required'] == 1, 'auto threshold for 1 member is 1')
-            check(data['auto']['members'] == ['pm-auto-0'], 'auto members listed')
-        probe = subprocess.run([jq, '-ce', '--arg', 'mode', 'probe',
-                                '--arg', 'secret', 'aa' * 24,
-                                '--arg', 'committed', 'no',
-                                '--slurpfile', 'spec', str(spec_p),
-                                '--slurpfile', 'r', str(rules_p),
-                                '-f', str(program), str(cfg_p)],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        check(probe.returncode == 0, 'health-plan probe mode: ' + probe.stderr[-200:])
-        if probe.returncode == 0:
-            doc = json.loads(probe.stdout)
-            tags = [o.get('tag') for o in doc.get('outbounds', [])]
-            check('pm-auto-0' in tags and 'pm--hop-auto-0' in tags,
-                  'relay landing and hop both in probe: ' + str(tags))
-            check(any(r.get('outboundTag') == 'pm-auto-0'
-                      for r in doc.get('routing', {}).get('rules', [])),
-                  'probe inbound routes to the landing outbound')
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+        plan = run('compare.jq', None, plan_args, phase='prepare')
+        tags = [n['tag'] for n in plan['snapshot']['nodes']]
+        check(len(tags) == 4 and len(set(tags)) == 4 and all(t.startswith('probe-') for t in tags),
+              'comparison plan carries four unique probe paths (two old, two new)')
+        check(len(plan['pools']) == 2 and
+              [p['rule']['name'] for p in plan['pools']] == ['auto', 'fast'],
+              'plan covers the default auto pool and the explicit fast pool')
+        pool0 = plan['pools'][0]
+        check(len(pool0['old']) == 1 and
+              sorted(n['tag'] for n in pool0['new']) == ['new-a', 'new-b'],
+              'the auto pool keeps its current member as baseline and both candidates')
+        old_paths = {path for pool in plan['pools'] for path in pool['old']}
+        new_paths = {n['path'] for n in pool0['new']}
+        check(len(old_paths) == 2 and len(new_paths) == 2 and old_paths.isdisjoint(new_paths),
+              'both old-only paths stay distinct from candidate paths')
+        check(old_paths <= set(tags) and new_paths <= set(tags),
+              'every baseline and candidate path is measured as a joint probe node')
+        check(set(plan['pools'][1]['old']) == old_paths - set(pool0['old']),
+              'the fast pool re-tests its own current member')
+        check(set(pool0['old']) | set(plan['pools'][1]['old']) == old_paths,
+              'old generation members are re-tested per pool')
+
+        def measurements(candidate_values, old_values=(0.5, 1048576, 1.0),
+                         eligible=True, measured=True):
+            rows = []
+            for tag in tags:
+                if tag in new_paths:
+                    rtt, speed, reliability = candidate_values
+                else:
+                    rtt, speed, reliability = old_values
+                row = {'tag': tag, 'measured': measured, 'eligible': eligible,
+                       'reliability': reliability, 'rtt': rtt, 'speed': speed,
+                       'country': 'US', 'sites': {}}
+                if not eligible:
+                    row['rtt'] = None
+                    row['speed'] = None
+                    row['reliability'] = 0
+                rows.append(row)
+            return rows
+
+        better = measurements((0.25, 2097152, 1.0))
+        decision = run('compare.jq', None, {'plan': [plan], 'measurements': [better]}, phase='decide')
+        comparison = decision['comparison']
+        check(sorted(comparison) == ['candidate', 'current', 'decision'],
+              'decision comparison has exactly the three contracted keys')
+        check(isinstance(comparison['candidate'], (int, float)) and
+              isinstance(comparison['current'], (int, float)) and
+              0 <= comparison['candidate'] <= 100 and 0 <= comparison['current'] <= 100,
+              'decision scores are bounded numbers')
+        check(comparison['candidate'] > comparison['current'] and
+              comparison['decision'] == 'apply' and
+              abs(comparison['candidate'] - quality(0.25, 2097152, 1.0)) < 1e-6 and
+              abs(comparison['current'] - quality(0.5, 1048576, 1.0)) < 1e-6,
+              'a strictly better candidate scores the measured quality and decides apply')
+        check({r['tag'] for r in decision['measurements']} == {'new-a', 'new-b'},
+              'decision measurements restore original candidate tags and drop old-only rows')
+        selected = decision['measurements'][0]['selected']
+        check(set(selected) == {'auto', 'fast'} and
+              len(selected['auto']) == 2 and len(selected['fast']) == 1,
+              'decision records each pool selection for build.jq')
+        check('selected' in decision['measurements'][0] and
+              all('selected' not in row for row in decision['measurements'][1:]),
+              'selected is attached to the first emission row only')
+
+        tie = measurements((0.5, 1048576, 1.0))
+        decision_tie = run('compare.jq', None, {'plan': [plan], 'measurements': [tie]}, phase='decide')
+        check(decision_tie['comparison']['decision'] == 'keep' and
+              abs(decision_tie['comparison']['candidate'] - decision_tie['comparison']['current']) < 1e-9,
+              'a tie keeps the running generation (strictly higher only)')
+        worse = measurements((4, 262144, 0.5))
+        decision_worse = run('compare.jq', None, {'plan': [plan], 'measurements': [worse]}, phase='decide')
+        check(decision_worse['comparison']['candidate'] < decision_worse['comparison']['current'] and
+              decision_worse['comparison']['decision'] == 'keep',
+              'a weaker candidate keeps the running generation')
+
+        missing_old = [row for row in better if row['tag'] not in old_paths]
+        failed = run('compare.jq', None, {'plan': [plan], 'measurements': [missing_old]},
+                     phase='decide', expect_error=True)
+        check(failed.returncode != 0 and 'incomplete comparison' in failed.stderr,
+              'the old generation members must be re-tested or the comparison fails')
+        unmeasured = measurements((0.25, 2097152, 1.0), measured=False)
+        failed = run('compare.jq', None, {'plan': [plan], 'measurements': [unmeasured]},
+                     phase='decide', expect_error=True)
+        check(failed.returncode != 0 and 'incomplete comparison' in failed.stderr,
+              'an unmeasured row fails the comparison')
+
+        first_plan = run('compare.jq', None, {
+            'snapshot': [snapshot], 'active': [None], 'rules': [rules], 'device': [device]},
+            phase='prepare')
+        first_tags = [n['tag'] for n in first_plan['snapshot']['nodes']]
+        zero_rows = [{'tag': tag, 'measured': True, 'eligible': False, 'reliability': 0,
+                      'rtt': None, 'speed': None, 'country': '', 'sites': {}}
+                     for tag in first_tags]
+        failed = run('compare.jq', None, {'plan': [first_plan], 'measurements': [zero_rows]},
+                     phase='decide', expect_error=True)
+        check(failed.returncode != 0 and 'no usable initial snapshot' in failed.stderr,
+              'a first install with zero usable score fails the comparison')
+
+        # build.jq consumes the per-pool selected map and restores outbounds.
+        built = run('build.jq', {'outbounds': []}, {
+            'snapshot': [snapshot], 'measurements': [decision['measurements']],
+            'rules': [rules], 'devices': [{'devices': [device]}]})
+        balancers = {b['tag']: b for b in built['routing']['balancers']}
+        check(len(balancers['auto']['selector']) == 2, 'build uses the selected auto candidates')
+        fast_selector = balancers['fast']['selector']
+        check(len(fast_selector) == 1 and fast_selector[0] == 'pm-fast-0',
+              'build uses the selected fast pool member')
+        chosen_tag = selected['fast'][0]['tag']
+        chosen_address = next(n['outbound']['settings']['servers'][0]['address']
+                              for n in snapshot['nodes'] if n['tag'] == chosen_tag)
+        out_by_tag = {o['tag']: o for o in built['outbounds']}
+        check(out_by_tag['pm-fast-0']['settings']['servers'][0]['address'] == chosen_address,
+              'the fast pool outbound is the member chosen by the comparison')
+
+        rank = run('measure-rank.jq', zero_rows, {})
+        check(len(rank) == len(zero_rows) and all(r.get('eligible') is False for r in rank),
+              'a complete weak-network sample ranks without error')
+        ranked = run('measure-rank.jq', better, {})
+        expected = [quality(row['rtt'], row['speed'], row['reliability'])
+                    for row in ranked]
+        check(all(row['eligible'] and abs(row['score'] - want) < 1e-9
+                  for row, want in zip(ranked, expected)) and
+              all(ranked[i]['score'] >= ranked[i + 1]['score']
+                  for i in range(len(ranked) - 1)),
+              'measure-rank emits the same bounded 60/25/15 score, best first')
+
+        # Receipt contract shapes (mirrors lib/v11/state.ps1 Test-V11Receipt).
+        receipt_program = (
+            '(.comparison == null) or '
+            '((.comparison|type)=="object" and '
+            '((.comparison|keys)==["candidate","current","decision"]) and '
+            '(.comparison.candidate|type)=="number" and '
+            '(.comparison.current|type)=="number" and '
+            '.comparison.candidate >= 0 and .comparison.candidate <= 100 and '
+            '.comparison.current >= 0 and .comparison.current <= 100 and '
+            '.comparison.decision == (if .comparison.candidate > .comparison.current '
+            'then "apply" else "keep" end) and '
+            '(.result=="failed" or '
+            '(if .comparison.decision=="apply" '
+            'then ([.result]|inside(["applied","applied-degraded"])) '
+            'else .result=="skipped" end)))')
+        base = {'schema': 1, 'attempt': '01234567-89ab-4cde-8f01-23456789abcd',
+                'snapshot_id': 'v3-0123456789ab', 'device_id': 'laptop-win',
+                'result': 'skipped', 'error': None, 'gen': '0123456789abcdef',
+                'bundle_digest': None, 'local_inputs_digest': None,
+                'stage': 'score-not-higher', 'at': '2026-11-30T12:00:00Z'}
+        keep_cmp = {'candidate': 50.0, 'current': 50.0, 'decision': 'keep'}
+        apply_cmp = {'candidate': 80.0, 'current': 50.0, 'decision': 'apply'}
+
+        def valid(doc):
+            result = subprocess.run([jq, '-e', receipt_program],
+                                    input=json.dumps(doc), text=True, capture_output=True)
+            return result.returncode == 0
+
+        check(valid(dict(base, comparison=keep_cmp)),
+              'skipped keep comparison satisfies the receipt comparison contract')
+        check(not valid(dict(base, comparison=dict(keep_cmp, extra=True))),
+              'receipt comparison rejects extra keys')
+        check(not valid(dict(base, comparison={'candidate': 101, 'current': 50, 'decision': 'apply'})),
+              'receipt comparison rejects out-of-range scores')
+        check(not valid(dict(base, comparison={'candidate': 80, 'current': 50, 'decision': 'keep'})),
+              'receipt comparison rejects a decision inconsistent with the scores')
+        check(valid(dict(base, result='applied', stage='verified', comparison=apply_cmp)),
+              'applied receipt accepts an apply comparison')
+        check(not valid(dict(base, result='applied', stage='verified', comparison=keep_cmp)),
+              'an applied receipt rejects a keep comparison')
+        check(not valid(dict(base, result='skipped', stage='score-not-higher', comparison=apply_cmp)),
+              'a skipped receipt rejects an apply comparison')
+        check(valid(dict(base, result='failed', error='rolled-back', stage='rollback',
+                         comparison=apply_cmp)),
+              'a failed receipt may carry either comparison decision')
+    except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+        check(False, 'comparison/receipt jq runtime: ' + str(exc))
+
+
+def test_three_relay_old_paths():
+    """256 candidates x 3 relay paths plus old members: dedupe, dynamic
+    budget for the heaviest 4-shard class and the shard/decide/build path."""
+    jq = shutil.which('jq') or '/usr/bin/jq'
+    jq_dir = ROOT / 'lib' / 'jq'
+
+    def run(program, value, args, phase=None):
+        command = [jq, '-e']
+        if phase is not None:
+            command += ['--arg', 'phase', phase]
+        for key, val in args.items():
+            command += ['--argjson', key, json.dumps(val)]
+        result = subprocess.run(command + ['-f', str(jq_dir / program)],
+                                input=json.dumps(value), text=True, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(program + ': ' + result.stderr[-500:])
+        return json.loads(result.stdout)
+
+    def run_files(program, value, files, phase=None):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [jq, '-e']
+            if phase is not None:
+                command += ['--arg', 'phase', phase]
+            for key, val in files.items():
+                path = Path(directory) / (key + '.json')
+                path.write_text(json.dumps(val), encoding='utf-8')
+                command += ['--slurpfile', key, str(path)]
+            result = subprocess.run(command + ['-f', str(jq_dir / program)],
+                                    input=json.dumps(value), text=True, capture_output=True)
+        if result.returncode:
+            raise RuntimeError(program + ': ' + result.stderr[-500:])
+        return json.loads(result.stdout)
+
+    def node(tag, address):
+        return {'tag': tag, 'source_id': 'synthetic', 'outbound': {
+            'tag': tag, 'protocol': 'socks',
+            'settings': {'servers': [{'address': address, 'port': 1234}]}}}
+
+    snapshot = {'nodes': [node('new-%03d' % i,
+                               '10.0.%d.%d' % (i // 256, i % 256)) for i in range(256)]}
+    pw = 'A' * 43 + '='
+    old_auto = node('pm-auto-0', 'old-auto.invalid')['outbound']
+    old_p1_hop = node('old-p1-hop', 'old-p1-relay.invalid')['outbound']
+    old_p1_exit = {'tag': 'pm-p1-0', 'protocol': 'socks',
+                   'settings': {'servers': [{'address': 'old-p1.invalid', 'port': 443}]},
+                   'streamSettings': {'sockopt': {'dialerProxy': 'old-p1-hop'}}}
+    old_p2_hop = node('old-p2-hop', 'old-p2-relay.invalid')['outbound']
+    old_p2_exit = {'tag': 'pm-p2-0', 'protocol': 'socks',
+                   'settings': {'servers': [{'address': 'old-p2.invalid', 'port': 443}]},
+                   'streamSettings': {'sockopt': {'dialerProxy': 'old-p2-hop'}}}
+    active = {'outbounds': [old_auto, old_p1_hop, old_p1_exit, old_p2_hop, old_p2_exit],
+              'routing': {'rules': [], 'balancers': [
+                  {'tag': 'auto', 'selector': ['pm-auto-0']},
+                  {'tag': 'p1', 'selector': ['pm-p1-0']},
+                  {'tag': 'p2', 'selector': ['pm-p2-0']}]}}
+    rules = {'default_pool': {'name': 'auto', 'take': 1, 'domains': ['auto.example']},
+             'pools': [
+                 {'name': 'p1', 'site': {'url': 'https://p1.example/s', 'codes': [200]},
+                  'take': 1, 'filter': 'site', 'domains': ['p1.example'],
+                  'empty_policy': 'block', 'match': {}},
+                 {'name': 'p2', 'site': {'url': 'https://p2.example/s', 'codes': [200]},
+                  'take': 1, 'filter': 'site', 'domains': ['p2.example'],
+                  'empty_policy': 'block', 'match': {}}]}
+
+    def relay(host):
+        return {'enabled': True, 'relay': {
+            'host': host, 'port': 443, 'protocol': 'shadowsocks',
+            'method': '2022-blake3-aes-256-gcm', 'password': pw, 'network': 'tcp'}}
+
+    device = {'id': 'win-test', 'health_port': 19080, 'inbounds': [], 'dns': {},
+              'pool_relays': {'auto': relay('relay-auto.invalid'),
+                              'p1': relay('relay-p1.invalid'),
+                              'p2': relay('relay-p2.invalid')}}
+    try:
+        plan = run('compare.jq', None, {'snapshot': [snapshot], 'active': [active],
+                   'rules': [rules], 'device': [device]}, phase='prepare')
+        tags = [n['tag'] for n in plan['snapshot']['nodes']]
+        new_paths = {n['path'] for pool in plan['pools'] for n in pool['new']}
+        old_paths = {path for pool in plan['pools'] for path in pool['old']}
+        check(len(new_paths) == 256 * 3,
+              'three relay pools produce 768 deduplicated candidate paths')
+        check(len(old_paths) == 3 and new_paths.isdisjoint(old_paths),
+              'the three active-generation members are kept as three distinct old paths')
+        check(len(tags) == 771 and len(set(tags)) == 771,
+              'the deduplicated joint plan holds 768 candidate + 3 old paths')
+        landing = sum(1 for n in plan['snapshot']['nodes'] if 'landing' in n)
+        check(landing == 770,
+              'every relayed candidate and relayed old path carries its landing outbound')
+        # Heaviest class of 771 paths over the default 4 shards.
+        load = (771 + 3) // 4
+        available = 3600 - 180 - load * 10
+        budget = min(available // load, 20)
+        deadline = 180 + load * (budget + 10)
+        check(load == 193 and budget == 7 and deadline == 3461,
+              '771 paths over 4 shards shrink to 7 s/path and a 3461 s deadline')
+        check(deadline <= 3600 and deadline <= 4200,
+              'the shared shard deadline stays inside the device and controller windows')
+
+        defaults = {name: {'ok': False, 'code': '000', 'attempts': 0, 'successes': 0}
+                    for name in ('auto', 'p1', 'p2')}
+        shards = []
+        for shard in range(4):
+            local_tags = tags[shard::4]
+            rows = []
+            for index in range(shard, len(tags), 4):
+                tag = tags[index]
+                fresh = tag not in old_paths
+                rows.append({'key': str(index), 'value': {
+                    'measured': True, 'eligible': True,
+                    'reliability': 1.0 if fresh else 0.5,
+                    'rtt': 0.25 if fresh else 4.0,
+                    'speed': 2097152 if fresh else 262144,
+                    'country': 'US',
+                    'sites': {'auto': fresh, 'p1': True, 'p2': True}}})
+            shards += run('measure-fill.jq', None, {
+                'tags': [local_tags], 'rows': rows, 'defaults': [defaults],
+                'shard_i': shard, 'shard_k': 4})
+        order = {tag: index for index, tag in enumerate(tags)}
+        merged = sorted(shards, key=lambda item: order[item['tag']])
+        ranked = run('measure-rank.jq', merged, {})
+        check(len(ranked) == 771 and {r['tag'] for r in ranked} == set(tags),
+              'four shards refill and merge all 771 joint rows without dropping old paths')
+        decision = run_files('compare.jq', None,
+                             {'plan': plan, 'measurements': ranked}, phase='decide')
+        check(decision['comparison']['decision'] == 'apply' and
+              decision['comparison']['candidate'] > decision['comparison']['current'],
+              'better candidate paths win against the re-tested old relay members')
+        selected = decision['measurements'][0]['selected']
+        check(set(selected) == {'auto', 'p1', 'p2'} and
+              all(len(selected[name]) == 1 for name in selected),
+              'each pool selects only a candidate path passing its own site probe')
+        built = run_files('build.jq', {'outbounds': []}, {
+            'snapshot': snapshot, 'measurements': decision['measurements'],
+            'rules': rules, 'devices': {'devices': [device]}})
+        balancers = {b['tag']: b for b in built['routing']['balancers']}
+        check(all(len(balancers[name]['selector']) == 1 for name in ('auto', 'p1', 'p2')),
+              'build emits one relay landing member per pool from the joint decision')
+    except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+        check(False, 'three-relay/old-path regression: ' + str(exc))
+
+
+def test_old_config_upgrade():
+    """An installed package configuration from before the network-quality
+    removal still resolves after upgrade: only the seven former leaves are
+    ignored, other unknown keys remain fatal, and upgrade leaves the operator
+    config untouched."""
+    schema = json.loads(read('config/package.config.schema.json'))
+    example = json.loads(read('config/package.config.example.json'))
+    paths = read('lib/paths.ps1')
+    upgrade = read('upgrade.ps1')
+    doc = read('docs/INSTALL.md')
+
+    def flatten(node, prefix=''):
+        result = set()
+        for key, value in node.items():
+            if not prefix and key == 'schema_version':
+                continue
+            name = prefix + '.' + key if prefix else key
+            if isinstance(value, dict):
+                result |= flatten(value, name)
+            else:
+                result.add(name)
+        return result
+
+    def flatten_schema(node, prefix=''):
+        result = set()
+        for key, value in (node.get('properties') or {}).items():
+            if not prefix and key == 'schema_version':
+                continue
+            name = prefix + '.' + key if prefix else key
+            if isinstance(value.get('properties'), dict):
+                result |= flatten_schema(value, name)
+            else:
+                result.add(name)
+        return result
+
+    retired_match = re.search(r'\$retiredKeys = @\((.*?)\)', paths, re.S)
+    retired = set(re.findall(r"'([^']+)'", retired_match.group(1))) if retired_match else set()
+    expected = {'supervisor.health_timeout_seconds', 'apply.health_timeout_seconds',
+                'apply.health_timeout_ms', 'health.probe_timeout_seconds',
+                'health.probe_max_seconds', 'health.retry_delay_seconds',
+                'health.latency_codes'}
+    check(retired == expected, 'the retired configuration leaves are exactly the network-quality keys')
+    schema_keys = flatten_schema(schema)
+    check(schema_keys.isdisjoint(retired), 'the schema no longer accepts any retired leaf')
+
+    old = json.loads(json.dumps(example))
+    old['supervisor']['health_timeout_seconds'] = 65
+    old['apply']['health_timeout_seconds'] = 60
+    old['apply']['health_timeout_ms'] = 70000
+    old['health'] = {'probe_timeout_seconds': 60, 'probe_max_seconds': 8,
+                     'retry_delay_seconds': 3, 'latency_codes': [200, 204]}
+    old_keys = flatten(old)
+    leftover = old_keys - retired
+    check(leftover == flatten(example),
+          'removing the seven retired leaves leaves exactly the current example key tree')
+    check(leftover <= schema_keys, 'every surviving old configuration key is in the schema')
+    old['health']['unexpected'] = 1
+    check('health.unexpected' not in schema_keys and
+          'health.unexpected' in (flatten(old) - retired),
+          'an unknown key inside the old health section is still rejected')
+
+    check(paths.find('if ($retiredKeys -ccontains $key) { continue }') <
+          paths.find("if (-not $index.ContainsKey($key)) { throw ('package-config: unknown key ' + $key) }"),
+          'retired leaves are skipped before the unknown-key refusal')
+    check(paths.find("$retiredKeys = @(") < paths.find('foreach ($key in $given.Keys)'),
+          'the retired list is defined before validating the given key tree')
+    check("if ($Relative -eq 'config/package.config.example.json' -or $Relative -eq 'config/package.config.schema.json')" in upgrade and
+          "'config/package.config.json'" not in upgrade.split('function Test-Replaceable')[1].split('function Get-Record')[0],
+          'upgrade replaces the schema/example but never the operator configuration')
+    check('七个网络质量叶子键会被精确忽略' in doc,
+          'INSTALL.md documents that old configurations resolve unchanged')
+
+
+def test_upgrade_identity_cas_rollback():
+    """The 1.2 upgrade path: 1.1.1 baseline records are validated as a whole,
+    an existing target is overwritten only through an identity CAS under both
+    locks, a failed run restores files plus manifest identity, and kept
+    obsolete payloads keep their manifest rows."""
+    upgrade = read('upgrade.ps1')
+    up_doc = read('docs/UPGRADE.md')
+    install_doc = read('docs/INSTALL.md')
+
+    for name in ('Read-UpgradeInstalledManifest', 'Test-UpgradeOwnedFile',
+                 'Assert-UpgradeBaseline', 'Assert-UpgradeJournalSettled',
+                 'Restore-UpgradeInstalledManifest', 'Invoke-UpgradePackage'):
+        check(bool(function_body(upgrade, name)), 'upgrade.ps1 defines ' + name)
+
+    # Replacement scope: the old health modules are deliberately not named
+    # (they are dropped as obsolete payload), while tests/licenses now travel.
+    replaceable = upgrade[upgrade.find('function Test-Replaceable'):upgrade.find('function Get-Record')]
+    check("StartsWith('licenses/'" in replaceable and "StartsWith('tests/'" in replaceable,
+          'upgrade covers tests/ and licenses/ payload')
+    check("StartsWith('lib/'" in replaceable and "StartsWith('platform/'" in replaceable,
+          'upgrade covers lib/ and platform/ code')
+    check("'config/package.config.json'" not in replaceable,
+          'upgrade never replaces the operator configuration')
+
+    # Both locks are held for the transaction; checks are repeated under them.
+    check(upgrade.count('Open-ProxyLock $P.InstallLock') == 1 and
+          upgrade.count('Open-V11Lock -Path $P.ApplyLock') == 1,
+          'upgrade takes install.lock once and apply.lock once')
+    check(upgrade.count('$applyLock.Dispose()') == 1 and
+          upgrade.count('$installLock.Dispose()') == 1,
+          'each lock is disposed exactly once')
+    lock_at = upgrade.find('Open-V11Lock -Path $P.ApplyLock')
+    dispose_at = upgrade.find('$applyLock.Dispose()')
+    requiesce_at = upgrade.find('Assert-UpgradeQuiescent -Package $P', lock_at)
+    rebaseline_at = upgrade.find('Assert-UpgradeBaseline -Package $P -Plan $plan', lock_at)
+    check(0 <= lock_at < requiesce_at < dispose_at and 0 <= lock_at < rebaseline_at < dispose_at,
+          'state quiescence and the identity CAS are re-proved while both locks are held')
+    check(upgrade.count('Assert-UpgradeBaseline -Package $P -Plan $plan') >= 2,
+          'the baseline CAS runs before and again under the locks')
+
+    # The record is validated as a whole before anything is rewritten.
+    for needle in ('installed.manifest.json is malformed',
+                   'installed.manifest.json belongs to another installation',
+                   'disagrees with VERSION',
+                   'invalid path', 'invalid digest', 'invalid owner class',
+                   'invalid install id', 'invalid file id', 'no file id for package path',
+                   'duplicate path'):
+        check(needle in upgrade, 'upgrade validates the installed record: ' + needle)
+    journal = function_body(upgrade, 'Assert-UpgradeJournalSettled')
+    check("'in-progress'" in journal and "'rollback-unconfirmed'" in journal and
+          "'complete'" in journal and "'rolled-back'" in journal,
+          'upgrade refuses an unsettled journal and accepts settled phases')
+
+    # Identity CAS: unrecorded, unowned or edited/replaced targets are refused.
+    owned = function_body(upgrade, 'Test-UpgradeOwnedFile')
+    for needle in ("owner_class -cne 'package'", 'install_id -cne $InstallId',
+                   'Get-FileSha256 -Path $Path', 'Get-V11FileId $Path',
+                   'file_id', 'ReparsePoint'):
+        check(needle in owned, 'identity CAS checks ' + needle)
+    check('refusing to overwrite an unrecorded path' in upgrade and
+          'installed object no longer matches its record' in upgrade and
+          'identity changed since the upgrade check' in upgrade and
+          'target changed since backup' in upgrade,
+          'upgrade refuses unrecorded, edited and concurrently changed targets')
+    check('source changed after verification' in upgrade,
+          'upgrade re-verifies the source bytes against the bundle manifest')
+    check('PM_UPGRADE_FAIL_AT' not in upgrade and '$env:' not in upgrade and
+          'injected failure' not in upgrade,
+          'upgrade.ps1 carries no environment-controlled fault injection')
+    for hook in ('before-replace', 'tamper-target', 'after-replace', 'after-manifest'):
+        fixture = inject_upgrade_fault(upgrade, hook)
+        check(fixture != upgrade and 'injected' in fixture,
+              'test fixture injects rollback boundary ' + hook)
+
+    # Rollback restores bytes, removes created files, proves hashes and then
+    # rewrites the installed manifest with the restored objects' true identity.
+    check('$expected[\'MANIFEST.json\'] = Get-FileSha256' in upgrade and
+          '$plan = @($expected.Keys' in upgrade and
+          'if ($expected.ContainsKey($relative)) { continue }' in upgrade,
+          'MANIFEST.json is part of the replaceable set and never treated as obsolete')
+    check('$obsoleteCandidates' in upgrade and '$removedObsolete' in upgrade and
+          '$obsoleteBefore' in upgrade,
+          'obsolete candidates are backed up and restored only when this run removed them')
+    restore = function_body(upgrade, 'Restore-UpgradeInstalledManifest')
+    check("$Expected.ContainsKey($relative)" in restore and 'Get-V11FileId $path' in restore and
+          'Get-V11FileSddl $path' in restore and '[string]$Current.Version' in restore,
+          'rollback rewrites true file id/mode and keeps the pre-upgrade version')
+    check("$journal.phase = 'rolled-back'" in upgrade and
+          "$journal.phase = 'rollback-unconfirmed'" in upgrade,
+          'rollback records rolled-back or rollback-unconfirmed')
+    check('installed.manifest.before' in upgrade and
+          '[IO.File]::Copy($P.InstalledManifest, $savedManifest' in upgrade,
+          'the pre-upgrade installed manifest is saved in the backup')
+    rollback = upgrade[upgrade.find('$rollback = {'):upgrade.find('$fail = {')]
+    check('Remove-Item -LiteralPath $destination' in rollback and
+          '[IO.File]::Exists($destination)' in rollback,
+          'rollback deletes files this upgrade created and proves absence')
+    check('$keptObsolete[$relative] = $entry' in upgrade and
+          'ConvertTo-ManifestRow' in upgrade,
+          'kept obsolete files retain their manifest rows')
+
+    for needle in ('身份 CAS', 'installed.manifest.before', 'in-progress',
+                   'rollback-unconfirmed', 'apply.lock', 'install.lock'):
+        check(needle in up_doc, 'UPGRADE.md documents ' + needle)
+    check('身份 CAS' in install_doc, 'INSTALL.md documents the upgrade identity CAS')
+    check((ROOT / 'VERSION').read_text().strip() == '1.2.1',
+          'VERSION is the 1.2.1 release')
+    check('1.2.1' in read('docs/INSTALL.md') and '1.2.1' in read('docs/README.md'),
+          'package docs name the 1.2.1 release')
+
+
+def test_no_network_health_gate():
+    """No surviving weak-network health gate or hook anywhere in the payload."""
+    hooks = read('platform/windows/v11-hooks.ps1')
+    engine = read('lib/v11/apply.ps1')
+    state = read('lib/v11/state.ps1')
+    paths = read('lib/paths.ps1')
+    for forbidden in ('function platform_health', 'function platform_healthy',
+                      'platform_health', 'pending-health-failed', 'health-failed',
+                      'no-eligible-measurements', 'no eligible measurements'):
+        check(forbidden not in hooks and forbidden not in engine and forbidden not in state,
+              'no network health gate remains: ' + forbidden)
+    check('HealthScript' not in paths and 'HealthTimeout' not in paths and
+          'ProbeMaxSeconds' not in paths and 'RetryDelaySeconds' not in paths,
+          'paths.ps1 derives no network health settings')
+    for name in ('Invoke-V11PlatformMeasure', 'platform_materialize', 'platform_restart',
+                 'platform_verify', 'platform_stop', 'platform_prepare_base'):
+        check(bool(function_body(hooks, name)), 'hooks define ' + name)
+    steps = re.search(r'\$script:V11Steps = @\((.*?)\)', engine, re.S)
+    check(bool(steps) and "'health'" not in steps.group(1),
+          'the transaction step list has no health step')
+
 
 UNVERIFIED = [
     'PowerShell 5.1 parsing and execution of every .ps1 (no host on the build machine)',
@@ -1753,12 +2690,12 @@ UNVERIFIED = [
     'Directory.Move / File.Move atomicity and flush durability on NTFS',
     'WinSW XML reload, Restart-Service, and the xray.exe child model',
     'Get-CimInstance Win32_Process/Win32_Service field values and CreationDate comparison',
-    'Get-NetTCPConnection Established ownership polling timing',
     'ACL protected-file proof (Test-V11ProtectedFile) against the configured SIDs',
     'GetFileInformationByHandle file identity on the target volume',
     'Service-name conflict refusal against a live SCM name, and a reinstall over a service this installation owns',
     'Uninstall stopping and sc delete of the two created services plus the registered image path read-back on a real host',
     'Rollback, freeze and reconcile behaviour under real crashes/reboots',
+    'PowerShell transaction branches around Invoke-V11Comparison (scratch ACL, jq output files, receipt loading) are structure-checked, not executed',
 ]
 
 
@@ -1768,7 +2705,8 @@ def main():
         VERBOSE = True
     for test in (test_digest, test_lock, test_claim_protocol, test_steps_and_order,
                  test_state_and_receipts, test_hooks, test_device_measurement,
-                 test_measure_shards, test_config_schema, test_service_xml,
+                 test_measure_budget_and_limits, test_measure_shards,
+                 test_config_schema, test_service_xml,
                  test_json_records, test_install_uninstall,
                  test_first_run_supervisor_and_uninstall_paths,
                  test_uninstall_state_gate_follows_config,
@@ -1777,10 +2715,14 @@ def main():
                  test_service_conflict_refusal,
                  test_no_old_protocol,
                  test_syntax_shape, test_manifests,
-                 test_build_conventional_outbounds, test_health_plan):
+                 test_build_conventional_outbounds, test_comparison_shard_build,
+                 test_comparison_engine_contract, test_comparison_and_receipt_jq,
+                 test_three_relay_old_paths, test_old_config_upgrade,
+                 test_upgrade_identity_cas_rollback,
+                 test_no_network_health_gate):
         test()
     print()
-    print('windows v1.1 structural tests: %d passed, %d failed' % (PASS, FAIL))
+    print('windows v1.2 structural tests: %d passed, %d failed' % (PASS, FAIL))
     print('UNVERIFIED (no PowerShell runtime; these are not claimed as passing):')
     for item in UNVERIFIED:
         print('  - ' + item)

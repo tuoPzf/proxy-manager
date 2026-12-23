@@ -1,10 +1,11 @@
 #!/bin/sh
-# Health guard for the Linux package (v1.1 stage B).
+# Run-generation guard for the Linux package (v1.1 stage B).
 #
-# One tick hands a read-only health observation to core/apply-v11.sh --guard:
-# the engine takes the same transaction lock as apply, resolves the active
-# generation and calls platform_health. It never reconciles, claims, restarts or
-# writes state on this path; a busy lock (a live apply) is simply skipped.
+# One tick hands a read-only run-generation observation to core/apply-v11.sh
+# --guard: the engine takes the same transaction lock as apply, resolves the
+# active generation and calls platform_verify. It never reconciles, claims,
+# restarts or writes state on this path; a busy lock (a live apply) is simply
+# skipped.
 #
 #   guard.sh --tick SECONDS
 #
@@ -48,9 +49,8 @@ export V11_SYSTEMCTL_BIN=$SYSTEMCTL_BIN
 export V11_TIMEOUT_BIN=$TIMEOUT_BIN
 export V11_CURL_BIN=$CURL_BIN
 export V11_JQ_BIN=$JQ_BIN
-export V11_HEALTH_URL=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
 export V11_SERVICE_TIMEOUT=${V11_SERVICE_TIMEOUT:-90}
-export V11_HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-30}
+export V11_VERIFY_TIMEOUT=${V11_VERIFY_TIMEOUT:-30}
 export V11_XRAY_TARGET_ENV=$XRAY_TARGET_ENV
 export V11_SERVICE_STAT=$XRAY_SERVICE_STAT
 export TMPDIR=${TMPDIR:-/tmp}

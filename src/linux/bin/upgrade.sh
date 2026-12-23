@@ -1,26 +1,36 @@
 #!/bin/sh
-# Replace the installed code from a newer bundle.
+# Replace the installed package files from a newer bundle.
 #
 #   bin/upgrade.sh --source DIR [--prefix DIR] [--dry-run]
 #
-# Only code is replaced: core/ schema/ platform/ bin/ lib/ contract/ VERSION.
-# state/, inbox/ and config/package.conf belong to the operator and are never
-# touched here. The runtime is not restarted on purpose: a running guard keeps
-# the code it already loaded, and the next apply/reload picks up the new code.
+# Run this entry point from the NEW bundle: it replaces the package payload
+# this bundle ships - VERSION, MANIFEST.sha256, bin/ lib/ core/ contract/
+# schema/ platform/ docs/ tests/ licenses/ and the two config templates - and
+# removes package files from the old installation that this bundle no longer
+# ships (for example 1.1.1's core/check-pools.sh, platform/linux/health.sh and
+# platform/linux/reload.sh). state/, inbox/, config/package.conf and the
+# published binaries under $PREFIX/{bin,share} belong to the operator or to
+# the installer and are never touched here. The runtime is not restarted on
+# purpose: a running guard keeps the code it already loaded, and the next
+# apply/reload picks up the new code.
 #
 # The installed tree is copied to STATE_DIR/upgrade-backup/<token>/ with
-# manifest.before and manifest.after, STATE_DIR/upgrade.json records the
-# transaction as in-progress before the first file is replaced, and a failure
-# replays manifest.before file by file. Only a tree that hashes back to
+# manifest.before, manifest.after and the pre-upgrade installed record
+# (installed.before). STATE_DIR/upgrade.json records the transaction as
+# in-progress before the first file is replaced, and a failure replays
+# manifest.before file by file - including an obsolete file that was deleted -
+# and restores the installed record. Only a tree that hashes back to
 # manifest.before counts as a rollback.
 #
-# Every overwrite is an identity CAS: a path that already exists must be
-# recorded as this installation's unchanged package object (install id, owner,
-# sha256, mode and dev:ino), and that proof is repeated immediately before the
-# bytes are swapped in. A byte-identical file that the record does not prove is
-# refused as well - an unreviewed copy is never adopted. The installed record
-# itself is validated as a whole first; a malformed (five-field) record refuses
-# the upgrade instead of being rewritten. The pending-transaction check runs
+# Every overwrite AND every obsolete-file deletion is an identity CAS: a path
+# that already exists must be recorded as this installation's unchanged
+# package object (install id, owner, sha256, mode and dev:ino), and that proof
+# is repeated immediately before the bytes are swapped in or the file is
+# removed. A byte-identical file that the record does not prove is refused as
+# well - an unreviewed copy is never adopted or deleted. A changed obsolete
+# file is kept and reported, never removed. The installed record itself is
+# validated as a whole first; a malformed (five-field) record refuses the
+# upgrade instead of being rewritten. The pending-transaction check runs
 # inside the transaction lock.
 #
 # Exit codes: 0 upgraded, 1 refused (nothing written), 2 rolled back,
@@ -79,13 +89,16 @@ manifest_extra_check "$source" "$source/MANIFEST.sha256"
 private_dir "$STATE_DIR" || die "invalid private state directory: $STATE_DIR"
 regular "$INSTALLED_MANIFEST" || die 'the package is not installed here (no state/installed.manifest)'
 
-# Only these relative paths move. Everything else in the bundle is either an
-# operator file or a payload that install.sh owns. Bundled binaries published by
-# install.sh under $PREFIX/bin (xray/jq/curl) are not code and not in a bundle
+# Package payload paths this upgrade replaces or cleans. config/package.conf is
+# operator data and deliberately not included; only the shipped example and
+# schema are package payload. Bundled binaries published by install.sh under
+# $PREFIX/bin (xray/jq/curl) and $PREFIX/share/xray are not in a bundle
 # manifest, so they are neither planned nor dropped from the installed record.
 replaced_rel() { # REL
     case $1 in
-        core/*|contract/*|schema/*|platform/*|bin/*|lib/*|VERSION) return 0 ;;
+        VERSION|MANIFEST.sha256|bin/*|lib/*|core/*|contract/*|schema/*|platform/*|docs/*|tests/*|licenses/*)
+            return 0 ;;
+        config/package.conf.example|config/package.conf.schema.json) return 0 ;;
     esac
     return 1
 }
@@ -97,9 +110,15 @@ build_plan() { # OUT
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in ''|'#'*) continue ;; esac
         rel=${line##* }
+        [ "$rel" != MANIFEST.sha256 ] || continue
         replaced_rel "$rel" || continue
         printf '%s\n' "$line" >> "$1" || die 'cannot write upgrade plan'
     done < "$source/MANIFEST.sha256"
+    # The installed PREFIX/MANIFEST.sha256 is package metadata too. The bundle
+    # manifest never lists itself, so it is planned explicitly.
+    _bp_man=$(sha256_of "$source/MANIFEST.sha256") || die 'cannot hash the source manifest'
+    printf '%s 644 MANIFEST.sha256\n' "$_bp_man" >> "$1" ||
+        die 'cannot write upgrade plan'
     [ -s "$1" ] || die 'source bundle contains no upgradeable files'
 }
 
@@ -118,8 +137,30 @@ if [ "$dry" = yes ]; then
         printf 'would replace %s\n' "$rel"
         changed=$((changed + 1))
     done < "$plan"
-    printf 'upgrade: %s planned, %s differ, version %s -> %s\n' \
-        "$planned" "$changed" \
+    removed=0
+    _dr_iid=$(sed -n '1p' "$STATE_DIR/install-id" 2>/dev/null | tr -d '\r') || _dr_iid=
+    case $_dr_iid in ''|*[!0-9a-f]*) _dr_iid= ;; esac
+    if [ "${#_dr_iid}" -eq 32 ] && manifest_validate "$INSTALLED_MANIFEST" &&
+        regular "$PREFIX/MANIFEST.sha256" &&
+        manifest_is_ours "$INSTALLED_MANIFEST" "$PREFIX/MANIFEST.sha256" "$_dr_iid"; then
+        while IFS=' ' read -r _dr_sum _dr_mode _dr_path _dr_row_iid _dr_owner _dr_ident \
+            || [ -n "${_dr_sum:-}" ]; do
+            [ -n "${_dr_sum:-}" ] || continue
+            _dr_rel=${_dr_path#"$PREFIX"/}
+            [ "$_dr_rel" != "$_dr_path" ] || continue
+            replaced_rel "$_dr_rel" || continue
+            awk -v r="$_dr_rel" '$3==r{f=1} END{exit !f}' "$plan" && continue
+            awk -v r="$_dr_rel" 'NF>=3 && $3==r{f=1} END{exit !f}' "$PREFIX/MANIFEST.sha256" || continue
+            [ "$_dr_owner" = package ] && [ "$_dr_row_iid" = "$_dr_iid" ] || continue
+            if regular "$_dr_path" &&
+                manifest_is_ours "$INSTALLED_MANIFEST" "$_dr_path" "$_dr_iid"; then
+                printf 'would remove %s\n' "$_dr_rel"
+                removed=$((removed + 1))
+            fi
+        done < "$INSTALLED_MANIFEST"
+    fi
+    printf 'upgrade: %s planned, %s differ, %s obsolete, version %s -> %s\n' \
+        "$planned" "$changed" "$removed" \
         "$(sed -n '1p' "$PREFIX/VERSION" 2>/dev/null || printf unknown)" \
         "$(sed -n '1p' "$source/VERSION" 2>/dev/null || printf unknown)"
     exit 0
@@ -194,8 +235,32 @@ backup=$STATE_DIR/upgrade-backup/$token
 mkdir -m 0700 -p -- "$backup/tree" || die 'cannot create the backup directory'
 before=$backup/manifest.before
 after=$backup/manifest.after
+installed_before=$backup/installed.before
 journal=$STATE_DIR/upgrade.json
 : > "$before" || die 'cannot write manifest.before'
+plan_rels=$backup/manifest.plan.rels
+awk '{print $3}' "$plan" > "$plan_rels" || die 'cannot stage plan path list'
+obsolete=$backup/obsolete.plan
+drop_rels=$backup/drop.rels
+old_bundle_rels=$backup/old-bundle.rels
+: > "$obsolete" || die 'cannot stage obsolete list'
+: > "$drop_rels" || die 'cannot stage obsolete list'
+: > "$old_bundle_rels" || die 'cannot stage old bundle list'
+# Obsolete candidates must have been payload of the OLD bundle: the installed
+# PREFIX/MANIFEST.sha256 is that bundle's file list. Published binaries under
+# $PREFIX/bin (xray/jq/curl) and rendered artifacts are recorded in
+# installed.manifest but are not in it, so they can never be mistaken for an
+# obsolete payload just because they share a directory prefix.
+if regular "$PREFIX/MANIFEST.sha256" &&
+    manifest_is_ours "$INSTALLED_MANIFEST" "$PREFIX/MANIFEST.sha256" "$install_id"; then
+    awk 'NF>=3 {print $3}' "$PREFIX/MANIFEST.sha256" > "$old_bundle_rels" ||
+        die 'cannot stage old bundle list'
+else
+    note 'old PREFIX/MANIFEST.sha256 is missing or not provably ours; no obsolete payload will be removed'
+fi
+cp -- "$INSTALLED_MANIFEST" "$installed_before" || die 'cannot back up the installed manifest'
+chmod 0600 "$installed_before" && chown 0:0 "$installed_before" ||
+    die 'cannot secure the installed manifest backup'
 
 write_journal() { # PHASE
     wj_tmp=$(mktemp "$STATE_DIR/.upgrade-json.XXXXXXXX") || return 1
@@ -204,8 +269,36 @@ write_journal() { # PHASE
         chmod 0600 "$wj_tmp" && mv -fT -- "$wj_tmp" "$journal"
 }
 
+# Package files the old installation records and the new bundle no longer
+# ships are removed only when the record proves this install owns the exact
+# bytes on disk (same install id, owner=package, sha256, mode and dev:ino).
+# Anything else is kept, reported, and keeps its installed-manifest row.
+while IFS=' ' read -r _ob_sum _ob_mode _ob_path _ob_iid _ob_owner _ob_ident \
+    || [ -n "${_ob_sum:-}" ]; do
+    [ -n "${_ob_sum:-}" ] || continue
+    _ob_rel=${_ob_path#"$PREFIX"/}
+    [ "$_ob_rel" != "$_ob_path" ] || continue
+    replaced_rel "$_ob_rel" || continue
+    grep -Fqx -- "$_ob_rel" "$plan_rels" && continue
+    grep -Fqx -- "$_ob_rel" "$old_bundle_rels" || continue
+    if [ "$_ob_owner" = package ] && [ "$_ob_iid" = "$install_id" ]; then
+        if [ ! -e "$_ob_path" ] && [ ! -L "$_ob_path" ]; then
+            printf '%s\n' "$_ob_rel" >> "$drop_rels" || die 'cannot stage obsolete list'
+        elif regular "$_ob_path" &&
+            manifest_is_ours "$INSTALLED_MANIFEST" "$_ob_path" "$install_id"; then
+            printf '%s\n' "$_ob_path" >> "$obsolete" || die 'cannot stage obsolete list'
+            printf '%s\n' "$_ob_rel" >> "$drop_rels" || die 'cannot stage obsolete list'
+        else
+            note "kept changed obsolete file: $_ob_rel"
+        fi
+    else
+        note "kept obsolete file with unknown identity: $_ob_rel"
+    fi
+done < "$INSTALLED_MANIFEST"
+
 # Backup keeps content; modes ride in manifest.before. A file that is about to
-# be created has no before entry and is removed again by a rollback.
+# be created has no before entry and is removed again by a rollback. Obsolete
+# files are backed up too so a rollback can restore them byte for byte.
 while read -r sum mode rel; do
     if regular "$PREFIX/$rel"; then
         case $rel in
@@ -215,6 +308,15 @@ while read -r sum mode rel; do
         manifest_write_entry "$before" "$PREFIX/$rel" || die "cannot record $rel"
     fi
 done < "$plan"
+while IFS= read -r _ob_path || [ -n "$_ob_path" ]; do
+    [ -n "$_ob_path" ] || continue
+    _ob_rel=${_ob_path#"$PREFIX"/}
+    case $_ob_rel in
+        */*) mkdir -p -- "$backup/tree/${_ob_rel%/*}" 2>/dev/null || die "cannot stage backup for $_ob_rel" ;;
+    esac
+    cp -p -- "$_ob_path" "$backup/tree/$_ob_rel" || die "cannot back up $_ob_rel"
+    manifest_write_entry "$before" "$_ob_path" || die "cannot record $_ob_rel"
+done < "$obsolete"
 sort -o "$before" "$before" || die 'cannot sort manifest.before'
 write_journal in-progress || die 'cannot publish the upgrade journal'
 
@@ -244,9 +346,11 @@ rollback() {
         fi
     done < "$after_candidates" 2>/dev/null || :
     [ "$rb_ok" = 1 ] || return 1
-    # A restore copies the bytes, so (st_dev, st_ino) changed. The installed
-    # manifest must record the true identity of what is on disk now, or every
-    # later identity check would refuse the restored file.
+    # The pre-upgrade record is the source of truth: a row for a file this run
+    # replaced or restored gets the true identity of what is on disk now; rows
+    # for untouched objects (the bundled binaries, adopted/operator objects and
+    # a changed obsolete file that was kept) are copied verbatim.
+    [ -f "$installed_before" ] || return 1
     _rb_tmp=$(mktemp "$STATE_DIR/.installed.rollback.XXXXXXXX") || return 1
     _rb_keep=0
     while read -r _rb_sum _rb_mode _rb_path _rb_iid _rb_owner _rb_ident || [ -n "${_rb_path:-}" ]; do
@@ -259,7 +363,7 @@ rollback() {
         printf '%s %s %s %s %s %s\n' "$_rb_sum" "$_rb_mode" "$_rb_path" \
             "${_rb_iid:-unknown}" "${_rb_owner:-package}" "${_rb_ident:-}" >> "$_rb_tmp" ||
             { _rb_keep=1; break; }
-    done < "$INSTALLED_MANIFEST"
+    done < "$installed_before"
     if [ "$_rb_keep" = 0 ] && chmod 0600 "$_rb_tmp" && chown 0:0 "$_rb_tmp" &&
         mv -fT -- "$_rb_tmp" "$INSTALLED_MANIFEST"; then
         return 0
@@ -282,12 +386,6 @@ fail_upgrade() { # REASON
 # files" pass uses the plan (every planned path) rather than manifest.after.
 after_candidates=$backup/manifest.plan
 cp -- "$plan" "$after_candidates" || die 'cannot stage plan copy'
-# Rows to drop and rewrite are exactly the paths this upgrade replaces. A row
-# outside the plan (the bundled $PREFIX/bin/{xray,jq,curl} payload is not code)
-# is kept verbatim: it may still be an identity-checked package object that
-# uninstall and a later install must keep recognising.
-plan_rels=$backup/manifest.plan.rels
-awk '{print $3}' "$plan" > "$plan_rels" || die 'cannot stage plan path list'
 
 while IFS= read -r line || [ -n "$line" ]; do
     case $line in ''|'#'*) continue ;; esac
@@ -298,9 +396,6 @@ while IFS= read -r line || [ -n "$line" ]; do
     dst=$PREFIX/$rel
     dst_dir=${dst%/*}
     [ -d "$dst_dir" ] || mkdir -p -- "$dst_dir" || fail_upgrade "cannot create $dst_dir"
-    if [ "${PM_UPGRADE_FAIL_AT:-}" = before-replace ] && [ -e "$dst" ]; then
-        printf '\n# injected edit\n' >> "$dst" 2>/dev/null || :
-    fi
     # Re-prove the target immediately before the swap: the pre-CAS read and this
     # write must not be separated by an operator or another writer.
     if [ -e "$dst" ] || [ -L "$dst" ]; then
@@ -318,12 +413,16 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
 done < "$plan"
 
-# Test hook (same convention as PM_FAIL_AT in core/apply-v11.sh): force the
-# rollback path after replacement so tests can prove rollback restores only
-# this transaction's objects and records their true identity.
-if [ "${PM_UPGRADE_FAIL_AT:-}" = after-replace ]; then
-    fail_upgrade 'injected failure after replacement (test hook)'
-fi
+# Remove only the obsolete package files whose identity CAS still holds at
+# the moment of removal. A failure rolls back the replacements and restores
+# every deleted file from the backup tree.
+while IFS= read -r _ob_path || [ -n "$_ob_path" ]; do
+    [ -n "$_ob_path" ] || continue
+    manifest_is_ours "$INSTALLED_MANIFEST" "$_ob_path" "$install_id" ||
+        fail_upgrade "identity changed since the upgrade check: $_ob_path"
+    rm -f -- "$_ob_path" || fail_upgrade "cannot remove obsolete payload: $_ob_path"
+    note "removed obsolete payload ${_ob_path#"$PREFIX"/}"
+done < "$obsolete"
 
 # Prove the replaced set before recording success.
 while read -r sum mode rel; do
@@ -333,15 +432,18 @@ while read -r sum mode rel; do
     fi
 done < "$plan"
 
-# Records the installed set: previous entries outside the replaced set stay,
-# replaced entries are rewritten from the source manifest.
+# Records the installed set: previous entries outside the replaced/deleted
+# sets stay verbatim (bundled binaries, adopted objects, and a changed
+# obsolete file that was kept), replaced entries are rewritten from the
+# source manifest and rows for the deleted obsolete files are dropped.
 installed_tmp=$(mktemp "$STATE_DIR/.installed.XXXXXXXX") || fail_upgrade 'cannot stage installed manifest'
 _up_iid=$(sed -n '1p' "$STATE_DIR/install-id" 2>/dev/null | tr -d '\r') || _up_iid=
 case $_up_iid in ''|*[!0-9a-f]*) _up_iid=unknown ;; esac
 while read -r osum omode opath oiid oowner oident || [ -n "${opath:-}" ]; do
     [ -n "${opath:-}" ] || continue
     orel=${opath#"$PREFIX"/}
-    if [ "$orel" != "$opath" ] && grep -Fqx -- "$orel" "$plan_rels"; then
+    if [ "$orel" != "$opath" ] &&
+        { grep -Fqx -- "$orel" "$plan_rels" || grep -Fqx -- "$orel" "$drop_rels"; }; then
         continue
     fi
     printf '%s %s %s %s %s %s\n' "$osum" "$omode" "$opath" "${oiid:-$_up_iid}" "${oowner:-package}" "${oident:-}" >> "$installed_tmp" ||

@@ -15,7 +15,7 @@
     },
     "nodes": {
       "type": "array",
-      "maxItems": 128,
+      "maxItems": 256,
       "items": {
         "type": "object",
         "required": ["tag", "source_id", "digest", "retained", "outbound"],

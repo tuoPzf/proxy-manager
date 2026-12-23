@@ -16,28 +16,22 @@
 #   V11_XRAY_BIN        Xray executable ("xray run -config FILE")
 #   V11_XRAY_UNIT       systemd unit that runs Xray (default xray.service)
 #   V11_SYSTEMCTL_BIN   systemctl binary
-#   V11_TIMEOUT_BIN     timeout binary used to bound systemctl/probes
-#   V11_CURL_BIN        curl binary used for the 204 probe
+#   V11_TIMEOUT_BIN     timeout binary used to bound systemctl
+#   V11_CURL_BIN        curl binary used by the device sampler
 #   V11_JQ_BIN          jq binary (the engine also exports JQ_BIN)
-#   V11_HEALTH_URL      URL probed for its HTTP status (default gstatic 204)
 #   V11_SERVICE_TIMEOUT seconds to wait for a MainPID after restart (default 60)
-#   V11_HEALTH_TIMEOUT  seconds for one health probe (default 30)
+#   V11_VERIFY_TIMEOUT  seconds to wait for the generation's own listener bind
+#                       during the run-generation proof (default 30)
 #   V11_XRAY_TARGET_ENV EnvironmentFile read by the unit (PM_XRAY_CONFIG=...)
 #   V11_SERVICE_STAT    diagnostic pid/starttime record written by restart
-#   V11_HEALTH_EVIDENCE directory that keeps the pool status lines of a
-#                       degraded/failed health probe (apply only; unset for the
-#                       read-only guard tick)
-#
-# Health (platform_health) runs platform/linux/health.sh over the generation's
-# own config.json and persisted rules.json after proving the process still owns
-# the health listener: 0 healthy, 2 only for a provable expected fail-closed
-# empty pool, anything else a failure.
 #
 # Run generation proof (platform_verify): MainPID -> starttime -> the process
 # cmdline carries exactly this generation's config.json -> that file hashes to
-# meta.json, is mode 0400 root-owned -> the health port is a LISTEN socket owned
-# by the pid (via /proc/<pid>/net/tcp{,6} + /proc/<pid>/fd) -> the socks health
-# probe answers 204. Any unprovable step fails; a 204 alone never substitutes.
+# meta.json, is mode 0400 root-owned -> the generation's reserved listener port
+# is a LISTEN socket owned by the pid (via /proc/<pid>/net/tcp{,6} +
+# /proc/<pid>/fd) and the process identity is unchanged across the check. Any
+# unprovable step fails. Network quality is measured for a candidate before a
+# switch and never gates or invalidates this ownership proof.
 
 _v11_jq() {
     if [ -n "${JQ_BIN:-}" ]; then printf '%s\n' "$JQ_BIN"
@@ -106,7 +100,9 @@ _v11_config_ok() {
     return 0
 }
 
-# Health port from the built config's reserved pm-health-socks inbound.
+# Reserved listener port from the built config's pm-health-socks inbound;
+# the run-generation proof checks that this port is a LISTEN socket owned by
+# the generation's process.
 _v11_health_port() {
     _vhp_cfg=$(_v11_gen_config "$1")
     [ -f "$_vhp_cfg" ] && [ ! -L "$_vhp_cfg" ] || return 1
@@ -147,21 +143,6 @@ _v11_listener_owned() {
         done
     done
     return 1
-}
-
-# HTTP status through the generation's socks health inbound, printed on stdout.
-_v11_probe_status() {
-    _vps_port=$1
-    [ -n "${V11_CURL_BIN:-}" ] || return 1
-    _vps_url=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
-    "$V11_CURL_BIN" -sS -o /dev/null -w '%{http_code}' \
-        --max-time "${V11_HEALTH_TIMEOUT:-30}" \
-        --socks5-hostname "127.0.0.1:$_vps_port" "$_vps_url" 2>/dev/null
-}
-
-_v11_probe_204() { # PORT
-    _vp2_code=$(_v11_probe_status "$1") || return 1
-    [ "$_vp2_code" = 204 ]
 }
 
 # Point the unit at GEN's config through the EnvironmentFile it reads. Atomic
@@ -247,9 +228,15 @@ _v11_measure_fanout() { # WORK SAMPLE DEVICE PORT SHARDS TMP MERGED
         else
             _v11mf_b=$(( _v11mf_a + _v11mf_step ))
         fi
+        # Same rule as platform_measure: the per-path window and the per-request
+        # ceilings come from the packaged sample.sh defaults, never from a PM_*
+        # the parent shell happened to carry in.
         JQ=$_v11mf_jq XRAY=${V11_XRAY_BIN:-xray} CURL=${V11_CURL_BIN:-curl} \
             SS=${V11_SS_BIN:-ss} \
             PM_SAMPLE_BUDGET=${V11_SAMPLE_BUDGET:-3600} \
+            PM_NODE_BUDGET= PM_LATENCY_TIMEOUT= PM_DOWNLOAD_TIMEOUT= \
+            PM_COUNTRY_TIMEOUT= PM_SITE_TIMEOUT= PROBE_CONNECT_TIMEOUT= \
+            PM_PATH_OVERHEAD= PM_BATCH_MARGIN= \
             SAMPLE_PORT_WINDOW_START=$_v11mf_a \
             SAMPLE_PORT_WINDOW_END=$_v11mf_b \
             sh "$_v11mf_sample" --inbox "$_v11mf_work" \
@@ -343,9 +330,18 @@ platform_measure() { # WORK OUT
         done
     fi
     [ "$_pmn_shards" -ge 1 ] || { rm -rf -- "$_pmn_tmp" 2>/dev/null || :; return 1; }
+    # The measurement terms are a property of this package, not of the shell
+    # that happened to start the sampler: an inherited PM_* left over from an
+    # older shell session (or an operator export) must not silently replace the
+    # packaged defaults -- 60 s per path and 5/10/5/5 s per request. Assigning
+    # them empty makes sample.sh fall back to its own defaults, which is the
+    # single place those numbers live; only the batch window stays a knob.
     if [ "$_pmn_shards" -eq 1 ]; then
         if ! JQ=$_pmn_jq XRAY=${V11_XRAY_BIN:-xray} CURL=${V11_CURL_BIN:-curl} \
                 PM_SAMPLE_BUDGET=${V11_SAMPLE_BUDGET:-3600} \
+                PM_NODE_BUDGET= PM_LATENCY_TIMEOUT= PM_DOWNLOAD_TIMEOUT= \
+                PM_COUNTRY_TIMEOUT= PM_SITE_TIMEOUT= PROBE_CONNECT_TIMEOUT= \
+                PM_PATH_OVERHEAD= PM_BATCH_MARGIN= \
                 SS=${V11_SS_BIN:-ss} \
                 sh "$_pmn_sample" --inbox "$_pmn_work" --out "$_pmn_tmp/out" \
                 --work "$_pmn_tmp/work" --device "$_pmn_device" \
@@ -432,10 +428,9 @@ platform_restart() { # GEN_DIR
 }
 
 # Run-generation proof only: the same MainPID runs exactly this generation's
-# config, owns the health listener, and its identity (pid + starttime) is
-# unchanged from the first read to the last. The HTTP 204 belongs to
-# platform_health; a 204 here would turn a fail-closed empty pool into a
-# "verify failed" rollback instead of the documented degraded commit.
+# config, owns its reserved listener, and its identity (pid + starttime) is
+# unchanged from the first read to the last. No outbound request is made here:
+# network quality never gates process ownership.
 platform_verify() { # GEN_DIR
     _pv_gen=$1
     _pv_cfg=$(_v11_gen_config "$_pv_gen")
@@ -448,9 +443,9 @@ platform_verify() { # GEN_DIR
     _v11_config_ok "$_pv_gen" || return 1
     _pv_port=$(_v11_health_port "$_pv_gen") || return 1
     # A freshly restarted Xray needs a moment to bind; poll the owned
-    # listener for up to V11_HEALTH_TIMEOUT seconds before failing.
+    # listener for up to V11_VERIFY_TIMEOUT seconds before failing.
     _pv_waited=0
-    _pv_limit=${V11_HEALTH_TIMEOUT:-30}
+    _pv_limit=${V11_VERIFY_TIMEOUT:-30}
     while ! _v11_listener_owned "$_pv_pid" "$_pv_port"; do
         [ "$_pv_waited" -lt "$_pv_limit" ] || return 1
         sleep 1
@@ -466,56 +461,6 @@ platform_verify() { # GEN_DIR
     _pv_st2=$(_v11_starttime "$_pv_pid2") || return 1
     [ "$_pv_st1" = "$_pv_st2" ] || return 1
     return 0
-}
-
-# Full health probe for the engine: the process still owns the listener, and
-# this generation's own pool plan (config + persisted rules) decides the
-# result. Exit 0 healthy; 2 only for a *provable* expected fail-closed empty
-# pool (check-pools prints it as mode=blocked status=empty); any other failure
-# - local probe unreachable, a populated pool without its own evidence, a
-# wrong answer - is a real failure the engine rolls back.
-#
-# When V11_HEALTH_EVIDENCE names a directory (bin/apply.sh sets it; the guard
-# path does not, so a read-only tick never writes), the pool status lines are
-# kept in health-last.log for a degraded or failed run.
-platform_health() { # GEN_DIR
-    _ph_gen=$1
-    _ph_cfg=$_ph_gen/config.json
-    _ph_rules=$_ph_gen/rules.json
-    [ -f "$_ph_cfg" ] && [ ! -L "$_ph_cfg" ] || return 1
-    [ -f "$_ph_rules" ] && [ ! -L "$_ph_rules" ] || return 1
-    _ph_port=$(_v11_health_port "$_ph_gen") || return 1
-    _ph_pid=$(_v11_mainpid 2>/dev/null || :)
-    case $_ph_pid in ''|0) return 1 ;; esac
-    _v11_listener_owned "$_ph_pid" "$_ph_port" || return 1
-    _ph_health=${V11_PKG_ROOT:-}/platform/linux/health.sh
-    [ -n "${V11_PKG_ROOT:-}" ] && [ -f "$_ph_health" ] && [ ! -L "$_ph_health" ] || return 1
-    [ -n "${V11_TIMEOUT_BIN:-}" ] || return 1
-    _ph_rc=0
-    if [ -n "${V11_HEALTH_EVIDENCE:-}" ] && [ -d "${V11_HEALTH_EVIDENCE}" ]; then
-        _ph_tmp=$V11_HEALTH_EVIDENCE/.health.tmp-$$
-        "$V11_TIMEOUT_BIN" -k 5s "${V11_HEALTH_TIMEOUT:-30}" sh "$_ph_health" \
-            "$_ph_cfg" "$_ph_rules" "$_ph_port" > "$_ph_tmp" 2>/dev/null || _ph_rc=$?
-        if [ "$_ph_rc" -eq 0 ]; then
-            rm -f -- "$_ph_tmp" "$V11_HEALTH_EVIDENCE/health-last.log"
-        else
-            chmod 600 -- "$_ph_tmp" 2>/dev/null || :
-            mv -f -- "$_ph_tmp" "$V11_HEALTH_EVIDENCE/health-last.log" 2>/dev/null ||
-                rm -f -- "$_ph_tmp"
-            cat -- "$V11_HEALTH_EVIDENCE/health-last.log" >&2 2>/dev/null || :
-        fi
-    else
-        "$V11_TIMEOUT_BIN" -k 5s "${V11_HEALTH_TIMEOUT:-30}" sh "$_ph_health" \
-            "$_ph_cfg" "$_ph_rules" "$_ph_port" >/dev/null 2>&1 || _ph_rc=$?
-    fi
-    return "$_ph_rc"
-}
-
-# Read-only probe used by the guard/status path: no writes, no restart, no
-# state change. Returns 0 only on a 204 through the health inbound.
-platform_healthy() { # GEN_DIR
-    _gh_port=$(_v11_health_port "$1") || return 1
-    _v11_probe_204 "$_gh_port"
 }
 
 platform_stop() { # GEN_DIR

@@ -1,7 +1,7 @@
 #!/system/bin/sh
-# Health guard for the Android package (v1.1 stage B).
+# Run-generation guard for the Android package (v1.1 stage B).
 #
-# One tick drains the inbox and then observes health.
+# One tick drains the inbox and then proves the running generation.
 #
 # The Linux package polls its inbox with a systemd timer; Android has no timer,
 # so the guard tick is the one place that turns a published bundle into a
@@ -13,9 +13,9 @@
 # (75/76) rather than raced. A failed apply leaves one attention key and is not
 # retried in a loop; the receipt keeps the failure detail.
 #
-# Then, as before, the tick hands a read-only health observation to
+# Then, as before, the tick hands a read-only run-generation observation to
 # core/apply-v11.sh --guard: the engine takes the same transaction lock,
-# resolves the active generation and calls platform_health. It never
+# resolves the active generation and calls platform_verify. It never
 # reconciles, claims or writes state on this path; a busy lock is skipped.
 #
 # A failed observation then hands one *locked* repair run to
@@ -74,19 +74,13 @@ export V11_BUSYBOX_BIN=$BUSYBOX_BIN
 export V11_SYSTEM_BIN=$SYSTEM_BIN
 export V11_CURL_BIN=$SYSTEM_BIN/curl
 export V11_JQ_BIN=$JQ_BIN
-export V11_HEALTH_URL=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
-export V11_HEALTH_TIMEOUT=${V11_HEALTH_TIMEOUT:-${HEALTH_TIMEOUT:-30}}
 export V11_SERVICE_STAT=$XRAY_SERVICE_STAT
 export V11_LOG_DIR=$LOG_DIR
 export TMPDIR=${TMPDIR:-$STATE}
 
-# One tick. The two sampling knobs are handed to this run only: a published
-# apply started by the same tick must keep probing health on its own terms
-# (applied vs applied-degraded), and a repair restart must not inherit the
-# tick's sampling either.
+# One tick. The diagnostic sampling knob is handed to this run only, so a
+# published apply started by the same tick keeps its own terms.
 run_tick() {
-    V11_HEALTH_SAMPLE=1 \
-    V11_HEALTH_EXTERNAL_EVERY=$HEALTH_EXTERNAL_EVERY \
     V11_GUARD_MANAGED_EVERY=$GUARD_MANAGED_EVERY \
         "$ANDROID_SH" "$PKG_ROOT/core/apply-v11.sh" --state "$STATE" --guard --hooks "$hooks"
 }

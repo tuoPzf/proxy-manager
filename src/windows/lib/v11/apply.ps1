@@ -17,19 +17,21 @@
 # contract names, and cleanup refuses to remove a claimed/work directory whose
 # attempt has no durable terminal record.
 #
-# Exit codes: 0 applied/applied-degraded/skipped/idle, 1 failed, 2 usage,
+# Exit codes: 0 applied/skipped/idle (a legacy applied-degraded record
+#             reconciles on the same 0 path), 1 failed, 2 usage,
 #             10 frozen/refused by reconcile, 75 lock busy, 76 lock unavailable,
 #             78 state/receipt write failed, or an attempt's transaction could
 #             not be proven cleared (Clear-V11TransactionOrFail throws and the
 #             entry point maps that throw to 78).
 
 $script:V11Steps = @('lock', 'reconcile', 'claim', 'work', 'verify', 'dedupe',
-    'measure', 'generation', 'pending', 'activate', 'restart', 'verify-run', 'health',
+    'measure', 'generation', 'pending', 'activate', 'restart', 'verify-run',
     'commit', 'receipt', 'log', 'installed', 'cleanup')
 
 $script:V11P = $null
 $script:V11BundleDigest = ''
 $script:V11LocalDigest = ''
+$script:V11DeclaredBundleDigest = ''
 $script:V11ClaimAttempt = ''
 $script:V11ClaimDir = ''
 $script:V11ClaimSnapshot = ''
@@ -165,14 +167,134 @@ function Move-V11Quarantine {
     }
 }
 
-# Write the receipt; 0 ok, 1 write failed (caller exits 78), 2 conflict (frozen).
+# Run jq and publish its stdout as a protected state file. Any non-zero exit
+# (including jq -e's false/null answer) is a comparison failure, never a
+# partial result. The caller decides the error token.
+function Write-V11ScoreFile {
+    param([string]$Path, [string[]]$Arguments)
+    $response = Invoke-ProxyCommand -Exe $script:V11P.Jq -ArgumentList $Arguments `
+        -TimeoutMilliseconds $script:V11P.Apply.JqTimeoutMs
+    if ($response.Code -ne 0) { throw 'comparison-invalid' }
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes([string]$response.Output)
+    if (-not (Write-V11BytesAtomic -Path $Path -Bytes $bytes -Acl $script:V11P.Acl)) { throw 'comparison-write' }
+}
+
+function Invoke-V11Comparison {
+    param([string]$Work, [string]$Out, [string]$Generation)
+    # Private scratch under the transaction, never alter the verified bundle.
+    $scratch = Join-Path $Work 'comparison'
+    if ((Get-V11PathKind $scratch) -ne 'absent') { throw 'comparison-conflict' }
+    try { New-ProtectedDirectory -Path $scratch -Acl $script:V11P.Acl }
+    catch { throw 'comparison-scratch' }
+    # The untouched published snapshot stays beside the private union plan:
+    # the published document is validated on its own bytes and the plan that
+    # is measured is derived from that copy, never from a rewritten one.
+    $published = Join-Path $scratch 'published.json'
+    foreach ($pair in @(
+            @('snapshot.json', 'published.json'),
+            @('devices.json', 'devices.json'),
+            @('rules.json', 'rules.json'),
+            @('run.json', 'run.json'))) {
+        $source = Join-Path $Work $pair[0]
+        $target = Join-Path $scratch $pair[1]
+        try { $bytes = [IO.File]::ReadAllBytes($source) } catch { throw 'comparison-input' }
+        if (-not (Write-V11BytesAtomic -Path $target -Bytes $bytes -Acl $script:V11P.Acl)) {
+            throw 'comparison-input'
+        }
+    }
+    $validator = Join-Path $script:V11P.JqDir 'validate-input.jq'
+    if (-not (Test-V11PlainFile $validator)) { throw 'comparison-input' }
+    $publishedCheck = Invoke-ProxyCommand -Exe $script:V11P.Jq `
+        -ArgumentList @('-nc', '-L', $script:V11P.JqDir, '-L', $script:V11P.JqSchema,
+            '--arg', 'kind', 'snapshot', '-f', $validator, $published) `
+        -TimeoutMilliseconds $script:V11P.Apply.JqTimeoutMs
+    if ($publishedCheck.Code -ne 0 -or ([string]$publishedCheck.Output) -notmatch '"ok"\s*:\s*true') {
+        throw 'comparison-input'
+    }
+    # Baseline: the active generation must still be the committed one. An
+    # active pointer is only usable when applied.json names it and its meta
+    # still hashes the config bytes; a first install has neither.
+    $active = Join-Path $scratch 'active.json'
+    if ($Generation) {
+        if (-not (Test-V11GenerationId $Generation)) { throw 'comparison-baseline' }
+        if ((Get-V11AppliedState $script:V11P.State) -ne 'ok') { throw 'comparison-baseline' }
+        if ((Get-V11ActiveGeneration $script:V11P.State) -cne $Generation) { throw 'comparison-baseline' }
+        $installed = Get-V11AppliedRecord $script:V11P.State
+        if ([string]$installed.gen -cne $Generation) { throw 'comparison-baseline' }
+        if (-not (Test-V11GenerationMetaOk $script:V11P.State $Generation ([string]$installed.snapshot_id))) {
+            throw 'comparison-baseline'
+        }
+        $config = Join-Path (Get-V11GenerationDirectory $script:V11P.State $Generation) 'config.json'
+        if (-not (Test-V11PlainFile $config)) { throw 'comparison-baseline' }
+        try { $configBytes = [IO.File]::ReadAllBytes($config) } catch { throw 'comparison-baseline' }
+        if (-not (Write-V11BytesAtomic -Path $active -Bytes $configBytes -Acl $script:V11P.Acl)) {
+            throw 'comparison-baseline'
+        }
+    } else {
+        if ((Get-V11AppliedState $script:V11P.State) -ne 'none') { throw 'comparison-baseline' }
+        Write-V11ScoreFile $active @('-n', 'null')
+    }
+    $device = Join-Path $scratch 'device.json'
+    Write-V11ScoreFile $device @('-ec', '--arg', 'id', $script:V11P.Device,
+        '[.devices[] | select(.id == $id)] | select(length == 1) | .[0]', (Join-Path $scratch 'devices.json'))
+    $engine = Join-Path $script:V11P.JqDir 'compare.jq'
+    if (-not (Test-V11PlainFile $engine)) { throw 'comparison-invalid' }
+    $plan = Join-Path $scratch 'plan.json'
+    Write-V11ScoreFile $plan @('-nec', '--arg', 'phase', 'prepare',
+        '--slurpfile', 'snapshot', $published, '--slurpfile', 'active', $active,
+        '--slurpfile', 'rules', (Join-Path $scratch 'rules.json'),
+        '--slurpfile', 'device', $device, '-f', $engine)
+    $snapshot = Join-Path $scratch 'snapshot.json'
+    $planShape = Invoke-ProxyCommand -Exe $script:V11P.Jq `
+        -ArgumentList @('-e', '.snapshot | select(type == "object")', $plan) `
+        -TimeoutMilliseconds $script:V11P.Apply.JqTimeoutMs
+    if ($planShape.Code -ne 0) { throw 'comparison-plan' }
+    Write-V11ScoreFile $snapshot @('-ec', '.snapshot', $plan)
+    $planCheck = Invoke-ProxyCommand -Exe $script:V11P.Jq `
+        -ArgumentList @('-e', '--slurpfile', 'plan', $plan, '. == $plan[0].snapshot', $snapshot) `
+        -TimeoutMilliseconds $script:V11P.Apply.JqTimeoutMs
+    if ($planCheck.Code -ne 0) { throw 'comparison-plan' }
+    $rank = Join-Path $scratch 'joint.json'
+    if ((Invoke-V11PlatformMeasure -Work $scratch -Out $rank) -ne 0) { throw 'comparison-measure' }
+    if (-not (Test-V11PlainFile $rank)) { throw 'comparison-measure' }
+    $rankCheck = Invoke-ProxyCommand -Exe $script:V11P.Jq `
+        -ArgumentList @('-e', 'type == "array"', $rank) `
+        -TimeoutMilliseconds $script:V11P.Apply.JqTimeoutMs
+    if ($rankCheck.Code -ne 0) { throw 'comparison-measure' }
+    $decision = Join-Path $scratch 'decision.json'
+    Write-V11ScoreFile $decision @('-nec', '--arg', 'phase', 'decide',
+        '--slurpfile', 'plan', $plan, '--slurpfile', 'measurements', $rank, '-f', $engine)
+    $decisionCheck = Invoke-ProxyCommand -Exe $script:V11P.Jq -ArgumentList @('-e', (
+        '(.measurements|type)=="array" and ((.comparison|type)=="object") and ' +
+        '((.comparison|keys)==["candidate","current","decision"]) and ' +
+        '(.comparison.candidate|type)=="number" and ' +
+        '.comparison.candidate >= 0 and .comparison.candidate <= 100 and ' +
+        '(.comparison.current|type)=="number" and ' +
+        '.comparison.current >= 0 and .comparison.current <= 100 and ' +
+        '.comparison.decision == (if .comparison.candidate > .comparison.current ' +
+        'then "apply" else "keep" end)'), $decision) `
+        -TimeoutMilliseconds $script:V11P.Apply.JqTimeoutMs
+    if ($decisionCheck.Code -ne 0) { throw 'comparison-invalid' }
+    # The bounded comparison is persisted beside the attempt's work tree so a
+    # recovery after a crash or reboot still writes it into the receipt.
+    $comparisonPath = Join-Path $Work 'comparison.json'
+    if ((Get-V11PathKind $comparisonPath) -ne 'absent') { throw 'comparison-conflict' }
+    Write-V11ScoreFile $comparisonPath @('-c', '.comparison', $decision)
+    $stored = $null
+    try { $stored = Read-V11JsonFile $comparisonPath } catch { throw 'comparison-invalid' }
+    if (-not (Test-V11Comparison $stored)) { throw 'comparison-invalid' }
+    Write-V11ScoreFile $Out @('-c', '.measurements', $decision)
+}
+
 function Write-V11ReceiptAt {
     param([string]$Attempt, [string]$Snapshot, [string]$Result, [string]$ErrorCode, [string]$Generation, [string]$Stage,
-        [string]$BundleDigest = $script:V11BundleDigest, [string]$LocalDigest = $script:V11LocalDigest)
+        [string]$BundleDigest = $script:V11BundleDigest, [string]$LocalDigest = $script:V11LocalDigest,
+        [string]$DeclaredBundleDigest = '')
     if ($ErrorCode -and $script:V11Errors -notcontains $ErrorCode) { $ErrorCode = 'unknown' }
     $code = Write-V11ReceiptRecord -Package $script:V11P -Attempt $Attempt -Snapshot $Snapshot `
         -Device $script:V11P.Device -Result $Result -ErrorToken $ErrorCode -Generation $Generation `
-        -BundleDigest $BundleDigest -LocalDigest $LocalDigest -Stage $Stage
+        -BundleDigest $BundleDigest -LocalDigest $LocalDigest -Stage $Stage `
+        -DeclaredBundleDigest $DeclaredBundleDigest
     switch ($code) {
         0 { return 0 }
         3 {
@@ -382,12 +504,7 @@ function Resolve-V11Running {
     }
     if ((Invoke-V11Hook -Name 'platform_restart' -ArgumentList @($directory)) -eq 0 -and
         (Invoke-V11Hook -Name 'platform_verify' -ArgumentList @($directory)) -eq 0) {
-        $health = Invoke-V11Hook -Name 'platform_health' -ArgumentList @($directory)
-        switch ($health) {
-            0 { $result = 'applied' }
-            2 { $result = 'applied-degraded' }
-            default { Set-V11Freeze 'pending-health-failed'; return 10 }
-        }
+        $result = 'applied'
         if (-not (Write-V11AppliedRecord -State $script:V11P.State -Generation $GenerationNew -Attempt $Attempt `
                 -Snapshot $Snapshot -Version $Version -BundleDigest $BundleDigest -LocalDigest $LocalDigest `
                 -Device $script:V11P.Device -Result $result -Acl $script:V11P.Acl)) {
@@ -987,6 +1104,13 @@ function Test-V11WorkBundle {
     if (-not (Test-V11PlainFile (Join-Path $Directory 'bundle.json'))) { return $false }
     $bundle = $null
     try { $bundle = Read-V11JsonFile (Join-Path $Directory 'bundle.json') } catch { return $false }
+    $declaredDigest = [string]$bundle.bundle_digest
+    if (([string]$bundle.attempt_id -ceq $script:V11ClaimAttempt) -and
+        ([string]$bundle.device_id -ceq $script:V11P.Device) -and
+        ([string]$bundle.snapshot_id -ceq $script:V11ClaimSnapshot) -and
+        (Test-V11DigestValue $declaredDigest)) {
+        $script:V11DeclaredBundleDigest = $declaredDigest
+    }
     $files = @($bundle.files)
     if ($files.Count -ne 4) { return $false }
     $names = @($files | ForEach-Object { [string]$_.name } | Sort-Object)
@@ -1165,6 +1289,7 @@ function Stop-V11Transaction {
 function Invoke-V11ApplyTransaction {
     $script:V11BundleDigest = ''
     $script:V11LocalDigest = ''
+    $script:V11DeclaredBundleDigest = ''
     $script:V11ClaimAttempt = ''
     $script:V11ClaimDir = ''
     $script:V11ClaimSnapshot = ''
@@ -1213,13 +1338,24 @@ function Invoke-V11ApplyTransaction {
     if ($workKind -eq 'unverifiable') { [Console]::Error.WriteLine('apply-v11: work-undecidable'); return 78 }
     if ($workKind -ne 'absent') { Remove-V11Path -Path $work -Label 'work-cleanup' }
     $null = [IO.Directory]::CreateDirectory($work)
+    # Identity evidence for an invalid-bundle receipt: the manifest's declared
+    # digest, accepted only when it names this attempt, device and snapshot.
+    try {
+        $declaredManifest = Read-V11JsonFile (Join-Path $script:V11ClaimDir 'bundle.json')
+        if (([string]$declaredManifest.attempt_id -ceq $script:V11ClaimAttempt) -and
+            ([string]$declaredManifest.device_id -ceq $script:V11P.Device) -and
+            ([string]$declaredManifest.snapshot_id -ceq $script:V11ClaimSnapshot) -and
+            (Test-V11DigestValue ([string]$declaredManifest.bundle_digest))) {
+            $script:V11DeclaredBundleDigest = [string]$declaredManifest.bundle_digest
+        }
+    } catch { }
     try {
         foreach ($name in @($script:V11BundleFiles + @('bundle.json'))) {
             if (-not (Test-V11PlainFile (Join-Path $script:V11ClaimDir $name))) { throw 'invalid-bundle' }
             [IO.File]::Copy((Join-Path $script:V11ClaimDir $name), (Join-Path $work $name))
         }
     } catch {
-        if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'failed' -ErrorCode 'invalid-bundle' -Generation '' -Stage 'work') -ne 0) { exit 78 }
+        if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'failed' -ErrorCode 'invalid-bundle' -Generation '' -Stage 'work' -DeclaredBundleDigest $script:V11DeclaredBundleDigest) -ne 0) { exit 78 }
         $null = Move-V11Quarantine -Attempt $script:V11ClaimAttempt -Reason 'invalid-bundle' -Source $script:V11ClaimDir
         Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
         return 1
@@ -1227,7 +1363,7 @@ function Invoke-V11ApplyTransaction {
 
     $script:V11Stage = 'verify'
     if (-not (Test-V11WorkBundle -Directory $work)) {
-        if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'failed' -ErrorCode 'invalid-bundle' -Generation '' -Stage 'verify') -ne 0) { exit 78 }
+        if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'failed' -ErrorCode 'invalid-bundle' -Generation '' -Stage 'verify' -DeclaredBundleDigest $script:V11DeclaredBundleDigest) -ne 0) { exit 78 }
         Confirm-V11Barrier -Attempt $script:V11ClaimAttempt -Result 'failed' -ErrorCode 'invalid-bundle'
         $null = Move-V11Quarantine -Attempt $script:V11ClaimAttempt -Reason 'invalid-bundle' -Source $script:V11ClaimDir
         Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
@@ -1321,7 +1457,7 @@ function Invoke-V11ApplyTransaction {
                 Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
                 return 1
             }
-            if ($appliedResult -eq 'applied') {
+            if ($appliedResult -in @('applied','applied-degraded')) {
                 if ((Test-V11GenerationExists $script:V11P.State $appliedGeneration) -and
                     (Test-V11GenerationMetaOk $script:V11P.State $appliedGeneration $appliedSnapshot) -and
                     (Invoke-V11Hook -Name 'platform_verify' -ArgumentList @((Get-V11GenerationDirectory $script:V11P.State $appliedGeneration))) -eq 0) {
@@ -1330,36 +1466,6 @@ function Invoke-V11ApplyTransaction {
                     [Console]::Out.WriteLine('apply-v11: skipped')
                     return 0
                 }
-                # Proof failed: fall through and re-apply.
-            } else {
-                # applied-degraded: re-prove, then re-evaluate health; never
-                # report skipped for a degraded run.
-                if (-not (Test-V11GenerationExists $script:V11P.State $appliedGeneration) -or
-                    -not (Test-V11GenerationMetaOk $script:V11P.State $appliedGeneration $appliedSnapshot) -or
-                    (Invoke-V11Hook -Name 'platform_verify' -ArgumentList @((Get-V11GenerationDirectory $script:V11P.State $appliedGeneration))) -ne 0) {
-                    if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'failed' -ErrorCode 'unknown' -Generation $appliedGeneration -Stage 'dedupe') -ne 0) { exit 78 }
-                    Confirm-V11Barrier -Attempt $script:V11ClaimAttempt -Result 'failed' -ErrorCode 'unknown'
-                    Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
-                    return 1
-                }
-                $health = Invoke-V11Hook -Name 'platform_health' -ArgumentList @((Get-V11GenerationDirectory $script:V11P.State $appliedGeneration))
-                $newResult = 'applied-degraded'
-                if ($health -eq 0) { $newResult = 'applied' }
-                if ($health -ne 0 -and $health -ne 2) {
-                    if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'failed' -ErrorCode 'unknown' -Generation $appliedGeneration -Stage 'dedupe') -ne 0) { exit 78 }
-                    Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
-                    return 1
-                }
-                if (-not (Write-V11AppliedRecord -State $script:V11P.State -Generation $appliedGeneration -Attempt ([string]$applied.attempt) `
-                        -Snapshot $appliedSnapshot -Version $appliedVersion -BundleDigest $appliedBundle -LocalDigest $appliedLocal `
-                        -Device $script:V11P.Device -Result $newResult -Acl $script:V11P.Acl)) {
-                    [Console]::Error.WriteLine('apply-v11: state-write')
-                    return 78
-                }
-                if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result $newResult -ErrorCode '' -Generation $appliedGeneration -Stage 'dedupe') -ne 0) { exit 78 }
-                Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
-                [Console]::Out.WriteLine('apply-v11: ' + $newResult)
-                return 0
             }
         } else {
             $reason = $null
@@ -1375,13 +1481,15 @@ function Invoke-V11ApplyTransaction {
         }
     }
 
-    # Device-local measurement (the POSIX platform_measure step): the pools are
-    # built from what *this* device just measured on this network, so the
-    # measurement runs on the verified WORK copy after dedupe (an identical,
-    # skipped bundle never probes again) and before the generation, because its
-    # output is the materialise input. Windows always measures: without the
-    # hook, or with a failed or invalid ranking, the attempt is failed before
-    # anything is generated and the running service is untouched.
+    # Device-local comparison (the POSIX platform_measure step): candidate
+    # paths and the active generation's current paths are measured together in
+    # one round on the verified WORK copy after dedupe (an identical, skipped
+    # bundle never compares again) and before the generation, because its
+    # outcome is the materialise input. Only a strictly higher candidate score
+    # is applied; a tie or a weaker candidate keeps the running generation with
+    # a skipped/score-not-higher receipt. Windows always compares: without the
+    # hook, or with a failed or invalid comparison, the attempt is failed
+    # before anything is generated and the running service is untouched.
     $script:V11Stage = 'measure'
     $measurements = Join-Path $script:V11P.State ('measurements-' + $script:V11ClaimAttempt + '.json')
     $measurementsKind = Get-V11PathKind $measurements
@@ -1390,9 +1498,20 @@ function Invoke-V11ApplyTransaction {
         Remove-V11Path -Path $measurements -Label 'measurements-cleanup'
     }
     $measureValid = $false
+    $comparison = $null
+    $baseline = ''
     if ($null -ne (Get-Command -Name 'Invoke-V11PlatformMeasure' -CommandType Function -ErrorAction SilentlyContinue)) {
-        try { $measureValid = ((Invoke-V11PlatformMeasure -Work $work -Out $measurements) -eq 0) }
-        catch { $measureValid = $false }
+        $baseline = Get-V11ActiveGeneration $script:V11P.State
+        try {
+            Invoke-V11Comparison -Work $work -Out $measurements -Generation $baseline
+            $comparison = Get-V11ComparisonForAttempt -State $script:V11P.State -Attempt $script:V11ClaimAttempt
+            if ($null -ne $comparison -and
+                (Get-V11ActiveGeneration $script:V11P.State) -ceq $baseline -and
+                ([string]$comparison.decision -eq 'apply' -or
+                 ([string]$comparison.decision -eq 'keep' -and (Test-V11GenerationId $baseline)))) {
+                $measureValid = $true
+            }
+        } catch { $measureValid = $false }
         if ($measureValid) {
             $measureValid = (Test-V11PlainFile $measurements)
             if ($measureValid) {
@@ -1413,7 +1532,23 @@ function Invoke-V11ApplyTransaction {
     }
 
     $script:V11Stage = 'generation'
-    $script:V11GenerationOld = Get-V11ActiveGeneration $script:V11P.State
+    if ([string]$comparison.decision -eq 'keep') {
+        # The kept attempt never creates the candidate generation: rebind its
+        # claim identity to the active generation as well, so the skipped
+        # receipt and the claim agree on all six fields if the process dies
+        # before cleanup and reconcile must prove the receipt describes it.
+        if (-not (Add-V11ClaimIdentity -Package $script:V11P -Attempt $script:V11ClaimAttempt `
+                -Snapshot $script:V11ClaimSnapshot -Directory $script:V11ClaimDir `
+                -Generation $baseline -BundleDigest $script:V11BundleDigest -LocalDigest $script:V11LocalDigest)) {
+            [Console]::Error.WriteLine('apply-v11: state-write')
+            return 78
+        }
+        if ((Write-V11ReceiptAt -Attempt $script:V11ClaimAttempt -Snapshot $script:V11ClaimSnapshot -Result 'skipped' -ErrorCode '' -Generation $baseline -Stage 'score-not-higher') -ne 0) { exit 78 }
+        Clear-V11TransactionOrFail -Attempt $script:V11ClaimAttempt
+        [Console]::Out.WriteLine('apply-v11: skipped:score-not-higher')
+        return 0
+    }
+    $script:V11GenerationOld = $baseline
     $script:V11GenerationNew = $generation
     # The ranking reaches platform_materialize through the process environment,
     # the same channel the POSIX engine exports; the previous value is restored
@@ -1453,13 +1588,7 @@ function Invoke-V11ApplyTransaction {
     if ((Invoke-V11Hook -Name 'platform_verify' -ArgumentList @($directory)) -ne 0) {
         return (Stop-V11Transaction -Reason 'verify-failed')
     }
-    $script:V11Stage = 'health'
-    $health = Invoke-V11Hook -Name 'platform_health' -ArgumentList @($directory)
-    switch ($health) {
-        0 { $result = 'applied' }
-        2 { $result = 'applied-degraded' }
-        default { return (Stop-V11Transaction -Reason 'health-failed') }
-    }
+    $result = 'applied'
 
     $script:V11Stage = 'commit'
     if (-not (Write-V11PendingCurrent -Stage 'verified' -GenerationOld $script:V11GenerationOld -GenerationNew $generation -Version $version)) {
@@ -1491,15 +1620,11 @@ function Invoke-V11ApplyTransaction {
 function Invoke-V11Guard {
     $active = Get-V11ActiveGeneration $script:V11P.State
     if ([string]::IsNullOrEmpty($active)) { [Console]::Out.WriteLine('apply-v11: guard:no-active'); return 0 }
-    $health = 0
     $directory = Get-V11GenerationDirectory $script:V11P.State $active
-    if (Test-V11GenerationExists $script:V11P.State $active) {
-        $health = Invoke-V11Hook -Name 'platform_health' -ArgumentList @($directory)
-    }
     if ($null -ne (Get-Command -Name 'platform_guard' -CommandType Function -ErrorAction SilentlyContinue)) {
         $null = Invoke-V11Hook -Name 'platform_guard' -ArgumentList @($directory)
     }
-    if ($health -ne 0) { return 1 }
+    if ((Invoke-V11Hook -Name 'platform_verify' -ArgumentList @($directory)) -ne 0) { return 1 }
     [Console]::Out.WriteLine('apply-v11: guard:ok')
     return 0
 }

@@ -19,11 +19,12 @@ def traceval($k): [$trace | split("\n")[] | rtrimstr("\r") | select(startswith($
 ($lat | numbers) as $l | ($down | numbers) as $d |
 ($default[0] + ($sites | from_entries)) as $s | ($l | median) as $r | ($d | median) as $b |
 {key: ($i | tostring), value: {
+    measured: true, probe_addr: null,
     country: (traceval("loc=") | if test("^[A-Z]{2}$") then . else "" end),
     ip: (traceval("ip=") | if test("^([0-9]{1,3}\\.){3}[0-9]{1,3}$|^[0-9A-Fa-f.]*:[0-9A-Fa-f.:]+$") then . else "" end),
     rtt: $r, speed: $b,
     latency_successes: ($l | length), download_successes: ($d | length),
     reliability: ((($l | length) + ($d | length)) / (3 + $rounds)),
-    eligible: (($l | length) >= 2 and ($d | length) == $rounds and $r > 0 and $b > 0),
+    eligible: (($l | length) >= 1 and ($d | length) >= 1 and $r > 0 and $b > 0),
     sites: ($s | map_values(.ok)), http: ($s | map_values(.code)),
     site_attempts: ($s | map_values(.attempts)), site_successes: ($s | map_values(.successes))}}

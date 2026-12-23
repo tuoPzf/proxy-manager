@@ -234,12 +234,16 @@ def transport_for(config, device, ssh_bin='ssh', scp_bin='scp'):
 
 # ---------------------------------------------------------------- receipts
 def _write_receipt(out_dir, device_id, snapshot_id, publish_status, apply_status,
-                   error=None):
-    accepted = apply_status in contract.ACCEPTED_APPLY
+                   error=None, comparison=None):
+    retained = (comparison is not None and isinstance(comparison, dict)
+                and comparison.get('decision') == 'keep')
+    accepted = apply_status in contract.ACCEPTED_APPLY and not retained
     receipt = receipt_module.build(
         device_id, snapshot_id, publish_status, apply_status, error=error,
         published_at=_now() if publish_status == 'published' else None,
         applied_snapshot_id=snapshot_id if accepted else None)
+    if comparison is not None:
+        receipt['comparison'] = comparison
     receipt_module.save(out_dir, device_id, receipt)
     return receipt
 
@@ -247,24 +251,39 @@ def _write_receipt(out_dir, device_id, snapshot_id, publish_status, apply_status
 def _translate(ctx, device_id, snapshot_id, record):
     """Map one v11 delivery record onto the controller receipt vocabulary.
 
-    an accepted apply status is reported only when the device
-    receipt behind it still validates against the deliverable this round
-    published - re-read with the same ``receipt_settles`` check the settlement
-    uses (schema, terminal result, attempt/device/snapshot/bundle_digest, failure
-    reason inside the device enumeration). A record whose digest or identity does
-    not agree is reported as ``unknown``, so the controller keeps waiting
-    instead of journaling a success it cannot prove.
+    An accepted apply status is reported only when the device receipt behind it
+    still validates against the deliverable this round published - re-read with
+    the same ``receipt_settles`` check the settlement uses (schema, terminal
+    result, attempt/device/snapshot/bundle_digest, comparison, keep stage,
+    failure reason inside the device enumeration). A record whose digest or
+    identity does not agree is reported as ``unknown``, so the controller keeps
+    waiting instead of journaling a success it cannot prove.
+
+    A verified keep (``comparison.decision == keep``) maps to
+    ``apply_status=skipped`` with ``applied_snapshot_id=None``: the candidate was
+    compared and rejected, never applied. Only a legacy dedupe skip without a
+    comparison still names the published snapshot as already active.
     """
     status = record.get('publish_status')
+    apply_status = record.get('apply_status') or 'unknown'
+    comparison = record.get('comparison')
+    if comparison is not None:
+        if not v11publish.valid_comparison(comparison, apply_status):
+            if status == 'published' and apply_status in contract.ACCEPTED_APPLY:
+                return _write_receipt(ctx.out_dir, device_id, snapshot_id,
+                                      'published', 'unknown',
+                                      error='receipt-unverified')
+            # Never carry an unverifiable comparison into a controller receipt.
+            comparison = None
     if status == 'published':
-        apply_status = record.get('apply_status') or 'unknown'
+        error = record.get('error') or None
         if apply_status in contract.ACCEPTED_APPLY:
-            if not _receipt_confirms(ctx, device_id, snapshot_id, record):
+            if error is not None or not _receipt_confirms(ctx, device_id, snapshot_id, record):
                 return _write_receipt(ctx.out_dir, device_id, snapshot_id,
                                       'published', 'unknown',
                                       error='receipt-unverified')
         return _write_receipt(ctx.out_dir, device_id, snapshot_id, 'published',
-                              apply_status, error=record.get('error') or None)
+                              apply_status, error=error, comparison=comparison)
     if status == v11publish.COMMITTED_UNKNOWN_TOKEN:
         return _write_receipt(ctx.out_dir, device_id, snapshot_id, 'unknown', 'unknown',
                               error=v11publish.COMMITTED_UNKNOWN_TOKEN)
@@ -277,6 +296,10 @@ def _receipt_confirms(ctx, device_id, snapshot_id, record):
     attempt = record.get('attempt')
     if not isinstance(attempt, str) or not v11publish.ATTEMPT_RE.match(attempt):
         return False
+    expected = record.get('apply_status')
+    comparison = record.get('comparison')
+    if comparison is not None and not v11publish.valid_comparison(comparison, expected):
+        return False
     pending = {
         'schema': 1,
         'device_id': device_id,
@@ -285,9 +308,11 @@ def _receipt_confirms(ctx, device_id, snapshot_id, record):
         'bundle_digest': record.get('bundle_digest'),
     }
     try:
-        return v11publish.probe_receipt(
+        confirmed = v11publish.probe_receipt(
             ctx.transports[device_id], ctx.device_states[device_id], pending,
-            adapter=ctx.adapters[device_id]) is not None
+            adapter=ctx.adapters[device_id])
+        return (confirmed is not None and confirmed.get('result') == expected
+                and confirmed.get('comparison') == comparison)
     except Exception:
         return False
 
@@ -307,7 +332,7 @@ def publish_device(ctx, device):
             relay_profiles=ctx.relay_profiles,
             poll_min=ctx.poll_min, poll_max=ctx.poll_max,
             poll_jitter=ctx.poll_jitter)
-    except v11publish.PublishInFlight as blocked:
+    except v11publish.PublishInFlight:
         return _write_receipt(ctx.out_dir, device['id'], ctx.snapshot_id, 'failed',
                               'unknown', error=v11publish.REDELIVERY_BLOCKED_TOKEN)
     except v11publish.PublishDeviceBusy:
@@ -450,8 +475,9 @@ def distribute(config, bundle, devices_path, out_dir, publish_state, parallel,
                 except OSError:
                     results.append(None)
     ok = all(receipt is not None and
-             receipt.get('publish_status') == 'published' and
-             receipt.get('apply_status') in contract.ACCEPTED_APPLY
+             isinstance(receipt.get('device_id'), str) and
+             receipt_module.is_valid(receipt, ctx.snapshot_id,
+                                      receipt['device_id'])
              for receipt in results)
     return contract.EXIT_OK if ok else contract.EXIT_FAILED
 

@@ -1,4 +1,4 @@
-# Bill of materials — proxy-agent-android-1.1.1
+# Bill of materials — proxy-agent-android-1.2.1
 
 Generated at build time from `vendor/SOURCES.json`. Every file listed
 below is shipped inside this package; the full license texts are in

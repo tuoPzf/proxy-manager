@@ -53,10 +53,6 @@ SCHEMA_REASONS = frozenset((
 SHRINK_REASONS = frozenset(('large-shrink',))
 
 
-class SourcesError(Exception):
-    """The fetch stage could not start; the message is a fixed token."""
-
-
 def private_directory(path):
     path = Path(os.path.abspath(str(path)))
     info = path.lstat()
@@ -66,24 +62,35 @@ def private_directory(path):
     return path
 
 
+def validate_sources(config):
+    """Validate a parsed sources.json document and return its source mapping.
+
+    Both the fetch stage and the doctor read the registry through this rule so
+    the doctor accepts exactly the layouts the runtime accepts: schema 1, valid
+    source ids, object settings and a boolean ``enabled`` (default true).
+    """
+    if (not isinstance(config, dict) or config.get('schema') != contract.SCHEMA_VERSION or
+            not isinstance(config.get('sources'), dict)):
+        raise ValueError('invalid-private-source-config')
+    sources = config['sources']
+    for source, settings in sources.items():
+        if (not isinstance(source, str) or not SOURCE_ID.fullmatch(source) or
+                not isinstance(settings, dict) or
+                type(settings.get('enabled', True)) is not bool):
+            raise ValueError('invalid-private-source-config')
+    return sources
+
+
 def load_sources(private_dir):
     try:
         config = json.loads(import_nodes.read_file(Path(private_dir) / 'sources.json', protected=True))
-        if (not isinstance(config, dict) or config.get('schema') != contract.SCHEMA_VERSION or
-                not isinstance(config.get('sources'), dict)):
-            raise ValueError
-        sources = config['sources']
-        for source, settings in sources.items():
-            if (not isinstance(source, str) or not SOURCE_ID.fullmatch(source) or
-                    not isinstance(settings, dict) or
-                    type(settings.get('enabled', True)) is not bool):
-                raise ValueError
-        return sources
+        return validate_sources(config)
     except (OSError, UnicodeError, ValueError, TypeError):
         raise ValueError('invalid-private-source-config') from None
 
 
 def url_file(private_dir, settings):
+    """Resolve one source's private .url path the same way the fetch stage does."""
     name = settings.get('url_file')
     if not isinstance(name, str):
         raise import_nodes.Rejected('invalid-source-file')

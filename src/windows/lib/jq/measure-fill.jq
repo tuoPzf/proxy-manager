@@ -17,7 +17,7 @@
 # the identity mapping, so an unsharded run publishes exactly what it did
 # before.
 ($rows | from_entries) as $by_index | $defaults[0] as $s |
-{country: "", ip: "", rtt: null, speed: null, latency_successes: 0,
+{measured: false, probe_addr: null, country: "", ip: "", rtt: null, speed: null, latency_successes: 0,
  download_successes: 0, reliability: 0, eligible: false,
  sites: ($s | map_values(.ok)), http: ($s | map_values(.code)),
  site_attempts: ($s | map_values(.attempts)),

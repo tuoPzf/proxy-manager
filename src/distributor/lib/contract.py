@@ -19,12 +19,13 @@ Rules for this file:
 """
 
 SCHEMA_VERSION = 1
-PACKAGE_NAME = 'proxy-distributor'
 
 #: Snapshot identity: ``v<version>-<12 hex chars of the content hash>``.
 SNAPSHOT_ID_RE = r'v[0-9]+-[0-9a-f]{12}'
 SNAPSHOT_ID_HASH_LEN = 12
 SNAPSHOT_CONTENT_SCHEMA = 1
+#: Hard upper bound on nodes in one snapshot (also the fresh-install default).
+SNAPSHOT_MAX_SELECTED = 256
 VERSION_MAX_DIGITS = 9
 VERSION_LIMIT = 10 ** VERSION_MAX_DIGITS
 CONTROLLER_PARALLEL_MAX = 3
@@ -47,11 +48,6 @@ EXIT_BUSY = 75
 EXIT_CLEANUP = 10
 EXIT_TERMINATED = 143
 
-#: Journal status vocabulary. A run is recorded once per run id; nothing else
-#: may appear in ``journal.json``.
-JOURNAL_STATUSES = ('in_progress', 'success', 'degraded', 'failed', 'busy', 'terminated')
-JOURNAL_MODES = ('fetch', 'apply')
-
 #: ``last_result`` values written by the device-side agent. The publisher
 #: clears ``inbox/.attempted`` only for these, and exits busy otherwise, so a
 #: half-applied previous round can never be published over.
@@ -66,10 +62,6 @@ ACCEPTED_APPLY = ('applied', 'applied-degraded', 'skipped')
 FAILED_APPLY = ('failed', 'rolled-back', 'rollback-unconfirmed',
                 'pending-cleanup-unconfirmed', 'commit-cleanup-unconfirmed')
 OBSERVED_APPLY = ACCEPTED_APPLY + FAILED_APPLY
-
-#: Values the controller may store in a receipt.
-RECEIPT_PUBLISH_STATUS = ('published', 'failed', 'unknown')
-RECEIPT_APPLY_STATUS = ('applied', 'applied-degraded', 'skipped', 'failed', 'unknown')
 
 #: Snapshot build failure vocabulary. ``lib/snapshot.py`` emits exactly these
 #: as ``distributor: <code>``; the controller folds anything else to
@@ -97,19 +89,14 @@ PUBLISH_ERROR_TOKENS = frozenset((
     'publish-interrupted', 'restore-unconfirmed', 'stage-owner-set-failed',
     'stage-acl-invalid', 'backup-exists', 'inbox-busy', 'stage-invalid',
     'publish-failed'))
-PUBLISH_ERROR_TOKEN_RE = r'(?<![A-Za-z0-9_-])PUBLISH-ERROR:([a-z][a-z0-9-]{0,47})(?![A-Za-z0-9_-])'
 PUBLISH_WARN_LITERAL = 'PUBLISH-WARN:cleanup-unconfirmed'
 
 #: Receipt/observe probe markers. The device prints one line per marker; the
 #: controller parses only these, never free-form output.
 RECEIPT_MARKER = 'PROXY_RECEIPT:'
-RECEIPT_HASH_MARKER = 'PROXY_HASH:'
-OBSERVE_TIMEOUT_S = 60
-PUBLISH_TIMEOUT_S = 300
 STOP_GRACE_S = 5
 DISTRIBUTION_GRACE_S = 30
 POLL_INTERVAL_S = 0.2
-WAIT_POLL_S = 5
 
 #: Device package layout shared by both sides. The installed package root is
 #: per platform and comes from the configuration; these names are protocol.
@@ -133,8 +120,3 @@ WINDOWS_BACKUP_MARKER_TEXT = 'proxy-package-inbox-backup-v1'
 
 #: Bundle members, in publication order. Every publisher copies exactly these.
 BUNDLE_FILES = ('snapshot.json', 'devices.json', 'rules.json')
-
-#: ``.attempted`` handling shared by the three publishers: claim on write,
-#: clear only when the device reports a terminal ``last_result``.
-ATTEMPTED_CLAIM = 'claim-on-swap'
-ATTEMPTED_BUSY_EXIT = EXIT_BUSY

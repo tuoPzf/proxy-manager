@@ -43,14 +43,6 @@ def receipts_dir(state, run_id):
     return Path(state) / 'receipts' / run_id
 
 
-def ensure_run_dirs(state, run_id):
-    root = private_dir(state)
-    private_dir(root / 'runs')
-    target = run_dir(root, run_id)
-    target.mkdir(mode=0o700)
-    return target
-
-
 def ensure_version_file(path):
     """Create the version counter at 0 if absent; verify an existing one.
 

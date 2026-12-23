@@ -9,7 +9,8 @@ any check fails.
 Checks:
   * tools present (python3, jq, ssh, scp, flock, curl), preferring ``vendor/``;
   * the packaged sampler binary ``vendor/xray-<arch>``;
-  * config/devices/rules/sources exist, are owner-only and validate;
+  * config/devices/rules and the source registry exist, are owner-only and
+    validate, as does every enabled source's configured ``url_file``;
   * state and sources are on the same filesystem;
   * the subscription can be fetched and parsed (content never printed);
   * per-device SSH host-key and privilege precheck (skippable).
@@ -167,13 +168,56 @@ class Doctor:
             self.problem('sources-permissions', 'chmod 0700 %s' % self.sources_dir)
         else:
             self.ok('sources')
-        for name in ('sources.json', 'default.url'):
-            path = self.sources_dir / name
+        registry = self.sources_dir / 'sources.json'
+        if not _private_file(registry):
+            self.problem('sources-file-permissions', 'chmod 0600 %s' % registry)
+        else:
+            self.ok('sources-sources.json')
+        self._source_files()
+
+    def _source_files(self):
+        """Check the .url file of every enabled source at its configured path.
+
+        ``sources.json`` is the only authority on file names: the legacy
+        ``default.url`` is checked only when a source names it, while
+        ``<id>.url`` and explicit ``url_file`` paths are checked in place.
+        Disabled sources are skipped like the fetch stage skips them. File
+        contents are never read or printed here.
+        """
+        registry = self.sources_dir / 'sources.json'
+        if not _private_file(registry):
+            return
+        try:
+            import sources as sources_module
+        except Exception:
+            return
+        try:
+            configured = sources_module.load_sources(self.sources_dir)
+        except ValueError:
+            return
+        for source, settings in sorted(configured.items()):
+            if not settings.get('enabled', True):
+                self.ok('source-%s-disabled' % source)
+                continue
+            try:
+                path = sources_module.url_file(self.sources_dir, settings)
+            except (ValueError, TypeError):
+                self.problem('invalid-source-file-%s' % source,
+                             'set url_file for source %s to a .url file inside %s'
+                             % (source, self.sources_dir))
+                continue
+            try:
+                path.lstat()
+            except OSError:
+                self.problem('source-file-missing-%s' % source,
+                             'create the .url file for source %s or disable/remove it'
+                             % source)
+                continue
             if not _private_file(path):
                 self.problem('sources-file-permissions',
-                             'chmod 0600 %s' % path)
-            else:
-                self.ok('sources-%s' % name)
+                             'chmod 0600 the .url file for source %s' % source)
+                continue
+            self.ok('source-%s' % source)
 
     def _validate(self, kind, path):
         cmd = [str(self.config.get('engine.shell') or '/bin/sh'),
@@ -207,13 +251,9 @@ class Doctor:
         except Exception:
             self.problem('subscription-engine-missing', 'reinstall the package')
             return
-        path = self.sources_dir / 'sources.json'
         try:
-            document = json.loads(path.read_text(encoding='utf-8'))
-            configured = document['sources']
-            if not isinstance(configured, dict):
-                raise ValueError
-        except (OSError, ValueError, KeyError, TypeError):
+            configured = sources_module.load_sources(self.sources_dir)
+        except ValueError:
             self.problem('invalid-sources-json', 'regenerate sources.json')
             return
         try:

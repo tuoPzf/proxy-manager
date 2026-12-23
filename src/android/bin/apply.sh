@@ -4,8 +4,9 @@
 #   apply.sh [--published] [--dry-run] [--measurements FILE] [--out FILE]
 #
 # The transaction itself is core/apply-v11.sh: one exclusive flock over
-# state/apply.lock, reconcile -> claim -> verify -> generation -> pending ->
-# activate -> restart -> verify -> health -> commit, with receipts and rollback.
+# state/apply.lock, reconcile -> claim -> verify -> dedupe -> measure -> compare
+# -> generation -> pending -> activate -> restart -> verify -> commit, with
+# receipts and rollback.
 # This script only loads config/android.conf, binds the transaction to the device
 # id written at install time, and exports the Android hook environment.
 #
@@ -92,8 +93,6 @@ export V11_BUSYBOX_BIN=$BUSYBOX_BIN
 export V11_SYSTEM_BIN=$SYSTEM_BIN
 export V11_CURL_BIN=$SYSTEM_BIN/curl
 export V11_JQ_BIN=$JQ_BIN
-export V11_HEALTH_URL=${V11_HEALTH_URL:-https://www.gstatic.com/generate_204}
-export V11_HEALTH_TIMEOUT=${V11_HEALTH_TIMEOUT:-${HEALTH_TIMEOUT:-30}}
 export V11_SERVICE_STAT=$XRAY_SERVICE_STAT
 export V11_LOG_DIR=$LOG_DIR
 export V11_START_TIMEOUT=${V11_START_TIMEOUT:-30}

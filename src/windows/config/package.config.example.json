@@ -42,23 +42,11 @@
   },
   "supervisor": {
     "poll_seconds": 10,
-    "health_interval_seconds": 300,
-    "health_timeout_seconds": 65
+    "health_interval_seconds": 300
   },
   "apply": {
     "jq_timeout_ms": 120000,
-    "health_timeout_seconds": 60,
-    "health_timeout_ms": 70000,
     "xray_test_timeout_ms": 120000
-  },
-  "health": {
-    "probe_timeout_seconds": 60,
-    "probe_max_seconds": 8,
-    "retry_delay_seconds": 3,
-    "latency_codes": [
-      200,
-      204
-    ]
   },
   "inbox": {
     "apply_lock_file": "apply.lock",

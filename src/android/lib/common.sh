@@ -259,6 +259,51 @@ manifest_write_entry() { # OUT PATH -- "sha mode path" (upgrade backups)
     printf '%s %s %s\n' "$mwe_sum" "$mwe_mode" "$2" >> "$1"
 }
 
+# Validate an installed record as a whole. Every row must be exactly the six
+# documented fields (sha256 mode path install_id owner_class dev:ino) with a
+# well-formed value in each. A record with a missing field (the old five-field
+# form), an extra field, an unknown owner class or a malformed identity is
+# refused as a unit: upgrade/uninstall must never rewrite or delete using a
+# record it cannot read completely.
+manifest_validate() { # FILE
+    _mvl_file=$1
+    [ -f "$_mvl_file" ] && [ ! -L "$_mvl_file" ] || return 1
+    _mvl_ok=1
+    _mvl_rows=0
+    while IFS=' ' read -r _mvl_sum _mvl_mode _mvl_path _mvl_iid _mvl_owner _mvl_ident \
+        || [ -n "${_mvl_sum:-}" ]; do
+        [ -n "${_mvl_sum:-}${_mvl_mode:-}${_mvl_path:-}" ] || continue
+        _mvl_rows=$((_mvl_rows + 1))
+        case $_mvl_sum in ''|*[!0-9a-f]*) _mvl_ok=0; continue ;; esac
+        [ "${#_mvl_sum}" -eq 64 ] || { _mvl_ok=0; continue; }
+        case $_mvl_mode in
+            [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
+            *) _mvl_ok=0; continue ;;
+        esac
+        case $_mvl_path in /*) ;; *) _mvl_ok=0; continue ;; esac
+        case $_mvl_path in *..*) _mvl_ok=0; continue ;; esac
+        case ${_mvl_iid:-} in
+            unknown) ;;
+            '')
+                _mvl_ok=0; continue ;;
+            *)
+                case $_mvl_iid in *[!0-9a-f]*) _mvl_ok=0; continue ;; esac
+                [ "${#_mvl_iid}" -eq 32 ] || { _mvl_ok=0; continue; }
+                ;;
+        esac
+        case ${_mvl_owner:-} in
+            package|adopted|operator) ;;
+            *) _mvl_ok=0; continue ;;
+        esac
+        # A missing field leaves the identity empty; an extra field leaves it
+        # with a space in it (read puts the remainder in the last variable).
+        case ${_mvl_ident:-} in
+            ''|:*|*:|*[!0-9:]*) _mvl_ok=0; continue ;;
+        esac
+    done < "$_mvl_file"
+    [ "$_mvl_ok" = 1 ] && [ "$_mvl_rows" -gt 0 ]
+}
+
 # One installed-manifest row: "sha mode path install_id owner_class dev:ino".
 # Prints "sha mode install_id owner_class dev:ino" (path omitted) for PATH.
 manifest_entry() { # MANIFEST PATH

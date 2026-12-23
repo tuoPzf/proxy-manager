@@ -19,12 +19,12 @@ sh install.sh --subscription-file /root/example/sub.url \
 
 | 归档名 | 解压目录 | 角色 | 安装在哪台机器 |
 | --- | --- | --- | --- |
-| `proxy-agent-linux-1.1.1.tar.gz` | `proxy-agent-linux-1.1.1/` | 设备包（agent） | Linux 设备 |
-| `proxy-agent-android-1.1.1.tar.gz` | `proxy-agent-android-1.1.1/` | 设备包（agent） | Android 设备 |
-| `proxy-agent-windows-1.1.1.zip` | `proxy-agent-windows-1.1.1/` | 设备包（agent） | Windows 设备 |
-| `proxy-distributor-1.1.1.tar.gz` | `proxy-distributor-1.1.1/` | 控制端 | 控制端主机 |
-| `proxy-relay-1.1.1.tar.gz` | `proxy-relay-1.1.1/` | 中转（relay） | 甲方自有的境外 VPS |
-| `proxy-egress-1.1.1.tar.gz` | `proxy-egress-1.1.1/` | 订阅出口（egress） | 控制端主机 |
+| `proxy-agent-linux-1.2.1.tar.gz` | `proxy-agent-linux-1.2.1/` | 设备包（agent） | Linux 设备 |
+| `proxy-agent-android-1.2.1.tar.gz` | `proxy-agent-android-1.2.1/` | 设备包（agent） | Android 设备 |
+| `proxy-agent-windows-1.2.1.zip` | `proxy-agent-windows-1.2.1/` | 设备包（agent） | Windows 设备 |
+| `proxy-distributor-1.2.1.tar.gz` | `proxy-distributor-1.2.1/` | 控制端 | 控制端主机 |
+| `proxy-relay-1.2.1.tar.gz` | `proxy-relay-1.2.1/` | 中转（relay） | 甲方自有的境外 VPS |
+| `proxy-egress-1.2.1.tar.gz` | `proxy-egress-1.2.1/` | 订阅出口（egress） | 控制端主机 |
 
 安装顺序固定：先装三个 agent 包，再装 `proxy-distributor`；`proxy-relay` 独立安装在中转 VPS 上，不参与控制端的发布顺序，只在需要第二跳时由控制端/第一跳引用。`proxy-egress` 同样独立安装，位置是控制端主机，不参与控制端的发布顺序；它读取已安装的控制端配置里的 `relay.profiles.<profile>`，因此通常放在控制端安装（或至少写好 `relay` 配置）之后，装完再把 `sources.egress` 指向它的回环端口；不用 egress 时控制端可以继续直连订阅。agent 包负责建立 `<package>/inbox`、`<package>/state` 与发布方使用的锁；控制端第一轮要向这些目录发布并取锁，agent 未装好时第一轮直接失败。三个 agent 包之间没有先后要求。同一台机器既作控制端又作设备时，两个包解到各自独立的目录，互不覆盖。
 
@@ -69,8 +69,8 @@ sh install.sh --subscription-file /root/example/sub.url \
 ## 3. 放置与校验
 
 ```sh
-tar -xf proxy-distributor-1.1.1.tar.gz
-cd proxy-distributor-1.1.1
+tar -xf proxy-distributor-1.2.1.tar.gz
+cd proxy-distributor-1.2.1
 sha256sum -c MANIFEST.sha256
 ```
 
@@ -94,7 +94,7 @@ sha256sum -c MANIFEST.sha256
 
 - `config.json`（`0600`）；
 - `<state>/devices.json`、`<state>/rules.json`（`0600`，schema 校验通过）；
-- `<state>/sources/default.url`（`0600`）、`<state>/sources/sources.json`（`0600`）；
+- `<state>/sources/sources.json`（`0600`）与其中每个已启用 source 的 `.url` 文件（`0600`；单源安装为 `<state>/sources/default.url`）；
 - `<state>/known_hosts`（`0600`）。
 
 ```sh
@@ -109,7 +109,7 @@ sh install.sh \
 
 `--rules-file` 缺省使用包内 `config/rules.default.json`，它在安装前通过 schema/语义校验。状态目录已存在时安装器拒绝初始化；配置已存在时同样拒绝。
 
-安装后先运行 `bin/doctor --config <config>`；它检查工具（优先包内 `vendor/`）、`vendor/xray-<arch>`、四个文档的存在与权限、state 与 sources 同卷、订阅可拉取并解析（不打印内容），以及每台设备的 SSH 主机密钥与提权预检（`--skip-remote` 可跳过远端检查）。安装器不启用也不启动 timer。
+安装后先运行 `bin/doctor --config <config>`；它检查工具（优先包内 `vendor/`）、`vendor/xray-<arch>`、四个文档的存在与权限、`sources.json` 登记的每个已启用 source 的 `url_file`（路径、存在、权限；禁用 source 不要求、文件内容不读取）、state 与 sources 同卷、订阅可拉取并解析（不打印内容），以及每台设备的 SSH 主机密钥与提权预检（`--skip-remote` 可跳过远端检查）。安装器不启用也不启动 timer。
 
 ### 4.2 配置文件
 
@@ -124,7 +124,7 @@ sh install.sh \
 | `schedule.*` | 开机延迟、周期、随机延迟、启动/停止超时 |
 | `controller.devices_file` | devices 文档（绝对路径） |
 | `controller.rules_file` | rules 文档（绝对路径） |
-| `controller.wait_apply` | 单轮等待设备应用回执的总预算（秒）；到点仍未终态则保留 inflight 屏障 |
+| `controller.wait_apply` | 单轮等待设备应用回执的总预算（秒，缺省 4200）；到点仍未终态则保留 inflight 屏障 |
 | `controller.receipt_poll_min` | 回执轮询的首次间隔（秒，缺省 1），之后按 2 倍递增 |
 | `controller.receipt_poll_max` | 回执轮询间隔上限（秒，缺省 8）；达到后固定按上限再叠加抖动 |
 | `controller.receipt_poll_jitter` | 抖动比例（0–1，缺省 0.25）；实际间隔落在 `[base, base×(1+jitter)]` |
@@ -137,9 +137,11 @@ sh install.sh \
 | `transport.ssh.strict_host_key` | `yes`、`accept-new` 或 `no`（`-o StrictHostKeyChecking`） |
 | `transport.methods` | 本次安装允许使用的传输方式（当前为 `ssh`） |
 | `platform.*` | 设备端包根目录、暂存目录与前缀 |
-| `snapshot.*` | 批大小、采样并发、入选节点上限 |
+| `snapshot.*` | `batch_size`（缺省 30，上限 128）、`parallel`（缺省 4，上限 128）、`max_selected`（1–256，新装缺省 256）；批次与并发不随节点上限放大 |
 
 回执等待与超时。发布提交之后，控制端按 `controller.receipt_poll_min → max` 的指数退避（1s → 2s → 4s → 8s，达到上限后固定）轮询设备回执，并叠加不超过 `receipt_poll_jitter` 的抖动；总预算仍由 `controller.wait_apply`（以及结算时的 `--settle-wait`）决定，读到匹配的终态回执立刻停止，不再等待。这取代了旧的 0.1 秒固定忙等。`transport.ssh.command_timeout` 是已建立连接后单条命令的硬超时：超时只算“本次探测失败”，既不算提交成功也不算失败——提交后超时仍按 `committed-unknown` 报告并保留 inflight 屏障，回执探测超时则继续按退避重试直到预算耗尽。
+
+等待窗口与采样预算。设备比较会同时重测最多 256 个候选路径和当前代的旧池成员（默认池/普通池各 `take` ≤4；中转路径按一条两跳路径计数），按 `V11_SAMPLE_BUDGET`（缺省 3600 秒）和 4 分片并行、每路径至多 60 秒网络预算执行（单次延迟/下载/国家/站点上限 5/10/5/5 秒，并由整轮预算按实际路径数与最重分片负载动态裁剪，分片共享截止不超过 3600 秒）。`controller.wait_apply` 缺省 4200 秒，等于设备 3600 秒采样窗口加 600 秒余量，用于 SSH 提交（`command_timeout` 120 秒）、设备应用与回执轮询；旧配置中显式写下的取值只要仍在 schema 范围内继续有效。
 
 校验：
 
@@ -157,10 +159,11 @@ python3 lib/config.py --config /etc/proxy-manager/config.json \
 ```
 /var/lib/proxy-manager/distributor/sources/
   sources.json                 source 注册表（schema 1）
-  default.url                  一行：HTTPS 订阅 URL
+  <id>.url                     一行：HTTPS 订阅 URL（按 url_file 显式命名）
+  default.url                  单源安装的缺省文件（等价于 source id=default）
 ```
 
-`sources.json`：
+`sources.json`（多源；单源安装只有 `default` 一项，`url_file` 指向 `default.url`）：
 
 ```json
 {
@@ -169,14 +172,17 @@ python3 lib/config.py --config /etc/proxy-manager/config.json \
     "default": {
       "enabled": true,
       "url_file": "/var/lib/proxy-manager/distributor/sources/default.url"
+    },
+    "another": {
+      "enabled": false,
+      "url_file": "/var/lib/proxy-manager/distributor/sources/another.url"
     }
   }
 }
 ```
 
-- source id 匹配 `[a-z][a-z0-9_]{0,30}`。
-- `url_file` 是 `.url` 文件的绝对路径，其目录必须恰好是 `sources.private_dir`；文件内容只有一条 `https://` URL，不含其他内容。
-- 这些文件从不复制进包树，也从不打印。任何密钥或 URL 都不会出现在 journal、回执或命令行中。
+- source id 匹配 `[a-z][a-z0-9_]{0,30}`；`enabled` 必须是布尔值（缺省 `true`）；禁用的 source 不拉取，也不要求其文件存在。
+- `url_file` 是 `.url` 文件的绝对路径，其目录必须恰好是 `sources.private_dir`；文件内容只有一条 `https://` URL，不含其他内容，权限 `0600`。文件从不复制进包树，也从不打印。任何密钥或 URL 都不会出现在 journal、回执或命令行中。
 
 订阅出口。拉取经 `sources.egress` 连接：
 
