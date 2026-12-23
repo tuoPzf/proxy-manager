@@ -109,7 +109,7 @@ stateDiagram-v2
 - 设备端：以实际在用池成员为基线，含订阅已移除成员。每轮与候选交错同条件测量，同路径去重。按同一组池等权汇总，请求成功率占 60、延迟 25、吞吐 15，合成 0–100 质量分；单次超时只计该次失败并保留已成功数据，不否决整轮。每条路径网络预算上限 60 秒，单次请求上限为延迟 5、下载 10、国家 5、站点 5 秒（三端统一）；整轮预算缺省 3600 秒、默认 4 分片（上限 8），按实际路径数与分片负载在整轮预算内缩短每路径预算（POSIX 端下限 5 秒、Windows 端下限 2 秒，放不下则测前拒绝），分片共享截止不超过整轮 3600 秒。采样不完整或缺测（`measured=false`）则无法比较，按 `measure-failed` 终止、不切换；无在用版本按零分。仅候选严格高分才应用，平分保留并写 `skipped`/`score-not-higher`（带 `comparison`）。重测不重发旧版本。保留站点限制、`xray -test`、进程归属和切换事务恢复；不再按网络健康检查否决或回滚。
 - 升级：**先升级三个设备端包，再升级控制端**（新控制端契约依赖已升级 agent）；`manifest.before/after` + 事务记录；失败按清单回放，回滚不确认时保留现场并返回专用退出码。
 - 卸载：只删除清单中且内容仍匹配的文件；状态、收件箱与用户文件保留。
-- 验证边界：1.2.1 已在隔离副本完成六包构建（`SHA256SUMS` 校验通过）与离线回归（common/compare/linux/android/windows/relay/egress 全部通过，见 `docs/STATUS-SUMMARY.md`），并已完成真机部署验收（六组件 1.2.1 部署确认、Android 应用成功）；独立的 [phone_openssh](https://github.com/tuoPzf/phone-openssh) 3.1.0 模块（私有仓库，需授权访问）安装验收通过，修复 Android 发布 SSH 无响应。未做长期稳定性或故障注入验证；Windows 包没有 PowerShell 运行时，只有静态结构测试与 jq 用例；离线通过不能替代真实设备、整机重启、GUI 或鉴权 API 验证。
+- 验证边界：1.2.1 已在隔离副本完成六包构建（`SHA256SUMS` 校验通过）与离线回归（common/compare/linux/android/windows/relay/egress 全部通过，见 `docs/STATUS-SUMMARY.md`），并已完成真机部署验收（六组件 1.2.1 部署确认、Android 应用成功）；独立的 [phone_openssh](https://github.com/tuoPzf/phone-openssh) 3.1.0 模块（公开仓库）安装验收通过，修复 Android 发布 SSH 无响应。未做长期稳定性或故障注入验证；Windows 包没有 PowerShell 运行时，只有静态结构测试与 jq 用例；离线通过不能替代真实设备、整机重启、GUI 或鉴权 API 验证。
 
 ## 7. 部署形态
 

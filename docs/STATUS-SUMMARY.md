@@ -67,7 +67,7 @@
   relay 全部通过、egress 124 checks passed；首轮失败 2 项（缺 `/dev/stdin`、测试基跨挂载硬链接 EXDEV）
   为隔离布局问题，修订隔离后复测全过。
 - 构建后原输入绑定与产物清单前后一致；**真机部署验收完成**：六组件 1.2.1 部署确认，Android 设备应用成功。
-- 独立模块 [`phone_openssh`](https://github.com/tuoPzf/phone-openssh) 3.1.0（私有仓库，需授权访问）已安装并验收通过，修复 Android 发布 SSH 无响应（独立仓库与发布）。
+- 独立模块 [`phone_openssh`](https://github.com/tuoPzf/phone-openssh) 3.1.0（公开仓库）已安装并验收通过，修复 Android 发布 SSH 无响应（独立仓库与发布）。
 
 ## 验证边界
 

@@ -149,7 +149,7 @@ Built archives can be verified file by file: run `sha256sum -c SHA256SUMS` next 
 completed an isolated packaging build (six packages + `SHA256SUMS`) and offline regression (common 1078,
 compare 41, linux 515, android 1246, windows 1024, relay/egress all passing; see `docs/STATUS-SUMMARY.md`),
 and on-device deployment acceptance is complete (all six components confirmed at 1.2.1, Android applied
-successfully; the independent [phone_openssh](https://github.com/tuoPzf/phone-openssh) 3.1.0 module (private repository; access requires authorization) is installed and accepted, fixing Android
+successfully; the independent [phone_openssh](https://github.com/tuoPzf/phone-openssh) 3.1.0 module (public repository) is installed and accepted, fixing Android
 publish-SSH unresponsiveness). Long-term stability and fault-injection validation were not performed.
 The Windows suite is static structural tests plus jq runtime cases
 (no PowerShell runtime);

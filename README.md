@@ -145,7 +145,7 @@ systemctl list-timers proxy-distributor.timer --all
 构建产物还可做逐文件校验：在与 `SHA256SUMS` 同目录执行 `sha256sum -c SHA256SUMS`。
 **验证边界**：上表是 1.1.1 已交付批次的历史数字。1.2.1 已完成隔离构建（六包 + `SHA256SUMS` 校验通过）
 与离线回归（common 1078、compare 41、linux 515、android 1246、windows 1024、relay/egress 全部通过，详见 `docs/STATUS-SUMMARY.md`），
-并已完成真机部署验收（六组件 1.2.1 部署确认、Android 应用成功）；独立的 [phone_openssh](https://github.com/tuoPzf/phone-openssh) 3.1.0 模块（私有仓库，需授权访问）安装验收通过，
+并已完成真机部署验收（六组件 1.2.1 部署确认、Android 应用成功）；独立的 [phone_openssh](https://github.com/tuoPzf/phone-openssh) 3.1.0 模块（公开仓库）安装验收通过，
 修复 Android 发布 SSH 无响应。未做长期稳定性或故障注入验证；Windows 测试套件为静态结构测试与 jq 运行时用例
 （无 PowerShell 运行时），离线通过不能替代真实设备、整机重启、GUI 或鉴权 API 验证。
 当前版本状态见 [docs/STATUS-SUMMARY.md](docs/STATUS-SUMMARY.md)；1.1.1 交付记录保留在 [docs/DELIVERY-v1.1.md](docs/DELIVERY-v1.1.md)。
