@@ -50,7 +50,7 @@ against its internal manifest.
 Built and checked in an isolated copy (packaging scans plus offline regression for
 common/compare/linux/android/windows/relay/egress), then **deployed and accepted on devices**:
 all six components are confirmed at 1.2.1 and the Android device applied the new generation
-successfully. The independent `phone_openssh` 3.1.0 module is installed and accepted (fixes
+successfully. The independent [`phone_openssh`](https://github.com/tuoPzf/phone-openssh) 3.1.0 module (private repository; access requires authorization) is installed and accepted (fixes
 Android publish-SSH unresponsiveness; maintained in its own repository). Long-term stability and
 fault-injection validation were not performed; the Windows suite is structural checks plus jq
 runtime cases (no PowerShell runtime). Offline passes do not replace real-device, reboot, GUI or
